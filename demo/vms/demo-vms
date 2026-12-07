@@ -1,0 +1,95 @@
+#!/bin/bash
+# Runs the persistent demo VMs. Disks live in the volume /vms and are created once from the base images in
+# /images (copied, so a re-download of the base images never touches a demo disk). cloud-init installs the
+# Puppet agent on the first boot; everything else comes from Puppet. On "docker stop" the guests are
+# powered down cleanly.
+#
+# SSH: demo-el9 on port 2221, demo-el10 on port 2222.
+set -euo pipefail
+ADMIN_IP=${ADMIN_IP:?}
+run=/run/demo-vms
+mkdir -p "$run"
+
+echo "waiting for the admin server's keys"
+until [ -f /keys/ready ]; do sleep 5; done
+
+prepare() {  # prepare el9|el10: disk and cloud-init seed, only if missing
+    local name=$1 v=${1#el} d=/vms/$1
+    mkdir -p "$d"
+    if [ ! -f "$d/disk.qcow2" ]; then
+        echo "$name: creating the disk"
+        qemu-img convert -O qcow2 "/images/$name.qcow2" "$d/disk.tmp"
+        qemu-img resize -q "$d/disk.tmp" 20G
+        mv "$d/disk.tmp" "$d/disk.qcow2"
+    fi
+    [ -f "$d/seed.iso" ] && return 0
+    local hash keys
+    hash=$(openssl passwd -6 -stdin < <(awk '$1 == "demoadmin" {print $2}' /demo/passwords.txt))
+    keys=$(sed 's/^/      - /' /keys/authorized_keys)
+    cat > "$d/user-data" <<EOF
+#cloud-config
+hostname: demo-$name
+fqdn: demo-$name.selsudo.test
+ssh_pwauth: true
+users:
+  - name: demoadmin
+    groups: wheel
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: false
+    passwd: "$hash"
+    ssh_authorized_keys:
+$keys
+runcmd:
+  - [sh, -c, "echo '$ADMIN_IP puppet.selsudo.test puppet ldap.selsudo.test' >> /etc/hosts"]
+  - [sh, -c, "for i in 1 2 3 4 5; do dnf -y install https://yum.voxpupuli.org/openvox8-release-el-$v.noarch.rpm && break; sleep 20; done"]
+  - [sh, -c, "for i in 1 2 3 4 5; do dnf -y install openvox-agent sssd-ldap sssd-tools oddjob-mkhomedir authselect policycoreutils-python-utils && break; sleep 20; done"]
+  - [authselect, select, sssd, with-mkhomedir, --force]
+  - [systemctl, enable, --now, oddjobd]
+  - [/opt/puppetlabs/bin/puppet, config, set, server, puppet.selsudo.test, --section, main]
+  - [/opt/puppetlabs/bin/puppet, config, set, runinterval, 5m, --section, agent]
+  - [systemctl, enable, --now, puppet]
+EOF
+    printf 'instance-id: demo-%s\nlocal-hostname: demo-%s\n' "$name" "$name" > "$d/meta-data"
+    genisoimage -quiet -output "$d/seed.tmp" -volid cidata -joliet -rock "$d/user-data" "$d/meta-data"
+    mv "$d/seed.tmp" "$d/seed.iso"
+    rm -f "$d/user-data"
+}
+
+start() {  # start el9|el10
+    local name=$1 v=${1#el} d=/vms/$1
+    local port=$((2221 + (v - 9)))
+    rm -f "$run/$name.pid" "$run/$name.mon"
+    qemu-system-x86_64 -name "demo-$name" -enable-kvm -cpu host -smp 2 -m "${VM_MEMORY:-2560}" \
+        -drive file="$d/disk.qcow2",if=virtio \
+        -drive file="$d/seed.iso",media=cdrom,readonly=on \
+        -netdev user,id=n0,hostfwd=tcp::"$port"-:22 -device virtio-net-pci,netdev=n0 \
+        -display none -serial file:"$d/console.log" \
+        -monitor unix:"$run/$name.mon",server=on,wait=off \
+        -daemonize -pidfile "$run/$name.pid"
+    echo "demo-$name started, SSH on port $port"
+}
+
+alive() { [ -f "$run/$1.pid" ] && kill -0 "$(cat "$run/$1.pid")" 2>/dev/null; }
+
+shutdown_all() {
+    echo "powering down the demo VMs"
+    for n in el9 el10; do
+        alive "$n" && echo system_powerdown | nc -U -w 2 "$run/$n.mon" >/dev/null || true
+    done
+    for _ in $(seq 80); do
+        alive el9 || alive el10 || break
+        sleep 1
+    done
+    exit 0
+}
+trap shutdown_all TERM INT
+
+for n in el9 el10; do prepare "$n"; start "$n"; done
+while true; do
+    sleep 10 &
+    wait $!
+    for n in el9 el10; do
+        alive "$n" || { echo "demo-$n stopped, starting it again" >&2; start "$n"; }
+    done
+done

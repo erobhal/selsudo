@@ -1,0 +1,223 @@
+#!/bin/bash
+# Entry point of the demo admin server. First start creates passwords, keys, certificates, the LDAP
+# directory and the Puppet CA; later starts reuse them from the volumes. Then it runs slapd, sshd and the
+# OpenVox server; if one of them exits, the container exits and Docker restarts it.
+#
+# Volumes: /demo (state), /keys (public data for the target VMs), /var/lib/ldap, /etc/puppetlabs.
+set -euo pipefail
+
+SERVER=/opt/puppetlabs/bin/puppetserver
+ENVDIR=/etc/puppetlabs/code/environments/production
+SUFFIX=dc=selsudo,dc=test
+
+newpw() { head -c 256 /dev/urandom | tr -dc 'a-km-zA-HJ-NP-Z2-9' | head -c 14; }
+pw() { awk -v u="$1" '$1 == u {print $2}' /demo/passwords.txt; }
+
+mkdir -p /demo/tls /demo/ssh /demo/roles /keys
+
+# --- passwords (generated once, never in the repository)
+if [ ! -f /demo/passwords.txt ]; then
+    (
+        umask 077
+        for u in demoadmin ldap-admin dave erin frank; do printf '%s %s\n' "$u" "$(newpw)"; done \
+            > /demo/passwords.txt.new
+        mv /demo/passwords.txt.new /demo/passwords.txt
+    )
+fi
+chown root:demoadmin /demo/passwords.txt
+chmod 0640 /demo/passwords.txt
+
+# --- SSH: host keys, demoadmin's password and keys, the lab key used towards the targets
+for t in ed25519 rsa; do
+    [ -f /demo/ssh/ssh_host_${t}_key ] || ssh-keygen -q -t "$t" -N "" -f /demo/ssh/ssh_host_${t}_key
+    cp -p /demo/ssh/ssh_host_${t}_key /demo/ssh/ssh_host_${t}_key.pub /etc/ssh/
+done
+[ -f /demo/lab_ed25519 ] || ssh-keygen -q -t ed25519 -N "" -C selsudo-demo-lab -f /demo/lab_ed25519
+chown demoadmin: /demo/lab_ed25519 /demo/lab_ed25519.pub
+chmod 0600 /demo/lab_ed25519
+echo "demoadmin:$(pw demoadmin)" | chpasswd
+{
+    cat /demo/lab_ed25519.pub
+    if [ -n "${EXTRA_AUTHORIZED_KEY:-}" ]; then echo "$EXTRA_AUTHORIZED_KEY"; fi
+} > /keys/authorized_keys
+install -d -m 0700 -o demoadmin -g demoadmin /home/demoadmin/.ssh
+install -m 0600 -o demoadmin -g demoadmin /keys/authorized_keys /home/demoadmin/.ssh/authorized_keys
+printf 'PasswordAuthentication yes\nPermitRootLogin no\n' > /etc/ssh/sshd_config.d/00-demo.conf
+cat > /etc/ssh/ssh_config.d/00-demo.conf <<CONF
+# The target VMs, reached through the VM container.
+Host demo-el9 demo-el10
+    HostName ${VMS_IP:?}
+    User demoadmin
+    IdentityFile /demo/lab_ed25519
+    StrictHostKeyChecking accept-new
+Host demo-el9
+    Port 2221
+    HostKeyAlias demo-el9
+Host demo-el10
+    Port 2222
+    HostKeyAlias demo-el10
+CONF
+rm -f /run/nologin
+
+# --- LDAP: own CA and server certificate, config, directory
+if [ ! -f /demo/tls/ldap.crt ]; then
+    (
+        cd /demo/tls
+        openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=selsudo demo CA" \
+            -keyout ca.key -out ca.crt 2>/dev/null
+        openssl req -newkey rsa:3072 -nodes -subj "/CN=ldap.selsudo.test" \
+            -keyout ldap.key -out ldap.csr 2>/dev/null
+        printf 'subjectAltName=DNS:ldap.selsudo.test\nextendedKeyUsage=serverAuth\n' > ext
+        openssl x509 -req -in ldap.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 3650 \
+            -extfile ext -out ldap.crt 2>/dev/null
+        rm -f ldap.csr ext
+    )
+fi
+chmod 0600 /demo/tls/ca.key
+chown ldap: /demo/tls/ldap.key
+chmod 0400 /demo/tls/ldap.key
+chmod 0644 /demo/tls/ca.crt /demo/tls/ldap.crt
+chmod 0755 /demo /demo/tls
+
+(
+    umask 077
+    cat > /demo/slapd.conf <<CONF
+include /etc/openldap/schema/core.schema
+include /etc/openldap/schema/cosine.schema
+include /etc/openldap/schema/inetorgperson.schema
+include /etc/openldap/schema/nis.schema
+pidfile /run/openldap/slapd.pid
+moduleload back_mdb.so
+TLSCACertificateFile /demo/tls/ca.crt
+TLSCertificateFile /demo/tls/ldap.crt
+TLSCertificateKeyFile /demo/tls/ldap.key
+access to attrs=userPassword by self write by anonymous auth by * none
+access to * by * read
+database mdb
+maxsize 104857600
+suffix "$SUFFIX"
+rootdn "cn=admin,$SUFFIX"
+rootpw $(slappasswd -s "$(pw ldap-admin)")
+directory /var/lib/ldap
+index objectClass,uid,uidNumber,gidNumber,memberUid eq
+CONF
+)
+chown ldap: /demo/slapd.conf
+mkdir -p /run/openldap
+chown ldap: /run/openldap /var/lib/ldap
+printf 'BASE %s\nURI ldapi:///\nTLS_CACERT /demo/tls/ca.crt\n' "$SUFFIX" > /etc/openldap/ldap.conf
+
+if [ ! -f /var/lib/ldap/data.mdb ]; then
+    person() {  # person uid uidNumber gidNumber name
+        printf 'dn: uid=%s,ou=people,%s\nobjectClass: account\nobjectClass: posixAccount\n' "$1" "$SUFFIX"
+        printf 'uid: %s\ncn: %s\nuidNumber: %s\ngidNumber: %s\n' "$1" "$4" "$2" "$3"
+        printf 'homeDirectory: /home/%s\nloginShell: /bin/bash\n' "$1"
+        printf 'userPassword: %s\n\n' "$(slappasswd -s "$(pw "$1")")"
+    }
+    group() {  # group cn gidNumber [memberUid...]
+        printf 'dn: cn=%s,ou=groups,%s\nobjectClass: posixGroup\ncn: %s\ngidNumber: %s\n' \
+            "$1" "$SUFFIX" "$1" "$2"
+        shift 2
+        for m in "$@"; do printf 'memberUid: %s\n' "$m"; done
+        printf '\n'
+    }
+    ldif=$(mktemp)
+    {
+        printf 'dn: %s\nobjectClass: dcObject\nobjectClass: organization\ndc: selsudo\no: selsudo demo\n\n' "$SUFFIX"
+        printf 'dn: ou=people,%s\nobjectClass: organizationalUnit\nou: people\n\n' "$SUFFIX"
+        printf 'dn: ou=groups,%s\nobjectClass: organizationalUnit\nou: groups\n\n' "$SUFFIX"
+        person dave 20001 20001 "Dave (myapp admin)"
+        person erin 20002 20102 "Erin (myapp log reader)"
+        person frank 20003 20003 "Frank (no role)"
+        group dave 20001
+        group frank 20003
+        group myapp-admins 20101 dave
+        group myapp-logreaders 20102
+    } > "$ldif"
+    chown ldap: "$ldif"
+    runuser -u ldap -- slapadd -q -f /demo/slapd.conf -l "$ldif"
+    rm -f "$ldif"
+fi
+chown -R ldap: /var/lib/ldap
+
+# --- Puppet server: CA once, then the code from the image (the volume keeps older copies otherwise)
+cat > /etc/puppetlabs/puppet/puppet.conf <<CONF
+[main]
+certname = puppet.selsudo.test
+server = puppet.selsudo.test
+dns_alt_names = puppet.selsudo.test,puppet
+environment_timeout = 0
+
+[server]
+# Demo only: port 8140 is reachable from the demo network, not from the LAN.
+autosign = true
+CONF
+sed -i 's/^JAVA_ARGS=.*/JAVA_ARGS="-Xms1g -Xmx1g"/' /etc/sysconfig/puppetserver
+if [ ! -d /etc/puppetlabs/puppetserver/ca/signed ]; then
+    "$SERVER" ca setup
+fi
+mkdir -p "$ENVDIR/manifests" "$ENVDIR/modules"
+# The modules come fresh from the image, but what selsudo-publish put in profile/files/selsudo (the built
+# policy and roles.list) is kept: if this start's publish fails, the targets go on with the last output.
+published=$ENVDIR/modules/profile/files/selsudo
+kept=$ENVDIR/.selsudo-published
+rm -rf "$kept"
+[ -d "$published" ] && mv "$published" "$kept"
+for m in /opt/demo/modules/* /opt/selsudo/puppet/selsudo /opt/demo/puppet/profile; do
+    rm -rf "$ENVDIR/modules/$(basename "$m")"
+    cp -r "$m" "$ENVDIR/modules/"
+done
+[ -d "$kept" ] && mv "$kept" "$published"
+cp /opt/demo/puppet/site.pp "$ENVDIR/manifests/site.pp"
+install -D -m 0644 /demo/tls/ca.crt "$ENVDIR/modules/profile/files/ldap-ca.crt"
+[ -n "$(ls -A /demo/roles)" ] || cp /opt/selsudo/examples/myapp.yaml /demo/roles/
+chown -R demoadmin: /demo/roles
+
+for t in el9 el10; do
+    [ -e "/opt/build/$t/dev/null" ] && [ ! -c "/opt/build/$t/dev/null" ] && rm -f "/opt/build/$t/dev/null"
+    [ -e "/opt/build/$t/dev/null" ] || mknod -m 0666 "/opt/build/$t/dev/null" c 1 3
+done
+# A role file that does not build must not stop LDAP and Puppet: the output published last stays, and the
+# error is in the log. /demo/publish.force (created by hand, kept on the state volume) publishes with
+# --force, so refusals for safety reasons in the demo's role files become warnings.
+force=""
+[ -e /demo/publish.force ] && force=--force
+selsudo-publish $force || echo "selsudo-publish failed: the output published last stays (see the errors above)" >&2
+touch /keys/ready
+
+# --- web interface (optional, on unless SELSUDO_WEB=off): HTTPS on port 8443 with its own certificate
+if [ "${SELSUDO_WEB:-on}" != off ]; then
+    if [ ! -f /demo/tls/web.crt ]; then
+        openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=selsudo demo web" \
+            -addext "subjectAltName=DNS:puppet.selsudo.test" \
+            -keyout /demo/tls/web.key -out /demo/tls/web.crt 2>/dev/null
+    fi
+    chown demoadmin: /demo/tls/web.key
+    chmod 0400 /demo/tls/web.key
+    chmod 0644 /demo/tls/web.crt
+    # selsudo web in directory mode: the same role files and selsudo-publish as over SSH.
+    login=basic
+    [ "${SELSUDO_WEB_LOGIN:-on}" = off ] && login=off
+    # Started again if it stops: it must never take LDAP and Puppet down with it.
+    (while true; do
+        runuser -u demoadmin -- env PYTHONPATH=/opt/selsudo/src python3 -m selsudo web \
+            --roles /demo/roles --publish /usr/local/bin/selsudo-publish \
+            --check "/usr/local/bin/demo check" --targets el9,el10 \
+            --login "$login" --user demoadmin --password-file /demo/passwords.txt --host puppet.selsudo.test \
+            --bind 0.0.0.0 --port 8443 --cert /demo/tls/web.crt --key /demo/tls/web.key \
+            --group-hint "A new group must exist in LDAP: demo group add GROUP, then demo member add USER GROUP (over SSH)." \
+            || true
+        sleep 5
+    done) &
+fi
+
+# --- services
+echo "starting slapd, sshd and the OpenVox server"
+slapd -u ldap -g ldap -f /demo/slapd.conf -h "ldaps:/// ldapi:///" -d 0 &
+/usr/sbin/sshd -D -e &
+"$SERVER" foreground &
+trap 'kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
+wait -n || true
+echo "a service exited, stopping the container" >&2
+jobs -p | xargs -r kill 2>/dev/null || true
+exit 1

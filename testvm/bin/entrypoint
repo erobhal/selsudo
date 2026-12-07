@@ -1,0 +1,8 @@
+#!/bin/bash
+# Creates the lab test key on first start, then waits.
+set -euo pipefail
+if [ ! -f /keys/id_ed25519 ]; then
+    ssh-keygen -q -t ed25519 -N "" -C selsudo-lab -f /keys/id_ed25519
+fi
+chmod 0644 /keys/id_ed25519.pub
+exec sleep infinity

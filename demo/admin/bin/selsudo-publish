@@ -1,0 +1,87 @@
+#!/bin/bash
+# Builds every role file in /demo/roles for el9 and el10 (in the build chroots) and puts the output where
+# the Puppet server serves it: profile/files/selsudo/<target>. The targets pick it up on their next run.
+# Every published role file is declared on the targets (roles.list, read by site.pp). A name listed in
+# /demo/roles/absent.txt is declared with ensure => absent; keep its role file until the targets have run.
+#   --test   build and check only, publish nothing
+#   --force  passed on to selsudo generate: refusals for safety reasons become warnings
+set -euo pipefail
+force=()
+test_only=
+for a in "$@"; do
+    case "$a" in
+        --force) force=(--force) ;;
+        --test) test_only=1 ;;
+        *) echo "usage: selsudo-publish [--test] [--force]" >&2; exit 2 ;;
+    esac
+done
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+files=/etc/puppetlabs/code/environments/production/modules/profile/files/selsudo
+
+# One build at a time: SSH, the web interface and the start of the server share the build directories.
+exec 9>/run/selsudo-publish.lock
+flock -n 9 || { echo "ERROR another selsudo-publish is running" >&2; exit 1; }
+
+shopt -s nullglob
+roles=(/demo/roles/*.yaml)
+[ ${#roles[@]} -gt 0 ] || { echo "no role files in /demo/roles" >&2; exit 1; }
+
+for t in el9 el10; do
+    root=/opt/build/$t
+    rm -rf "$root/work"
+    mkdir -p "$root/work/roles"
+    cp -r /opt/selsudo/src "$root/work/src"
+    cp "${roles[@]}" "$root/work/roles/"
+    for r in "${roles[@]}"; do
+        echo "--- $t: $(basename "$r")"
+        chroot "$root" /usr/bin/env -i PATH=/usr/sbin:/usr/bin PYTHONPATH=/work/src \
+            python3 -m selsudo generate "${force[@]}" "/work/roles/$(basename "$r")" -o /work/out
+    done
+done
+
+# What only shows across role files (selsudo lint): a name, group, role or relabeled path in two of
+# them would otherwise stop the Puppet run of every target. Run in the build roots, which have PyYAML;
+# once per target, as each build knows its own relabeled paths.
+list=$(mktemp)
+trap 'rm -f "$list"' EXIT
+for t in el9 el10; do
+    [ -f /demo/roles/absent.txt ] && cp /demo/roles/absent.txt "/opt/build/$t/work/absent.txt"
+    chroot "/opt/build/$t" /usr/bin/env -i PATH=/usr/sbin:/usr/bin PYTHONPATH=/work/src \
+        python3 -m selsudo lint --check "/work/out/$t/check" --absent /work/absent.txt \
+        --roles-list /work/roles.list "${roles[@]/#\/demo\/roles\//\/work\/roles\/}"
+done
+cp /opt/build/el9/work/roles.list "$list"
+
+# A warning only. A group the targets cannot resolve gets no mapping: their Puppet run reports an error
+# and nobody gets the role. Skipped without a message while slapd is not up (the publish at server start).
+python3 - /opt/build/el9/work/out/el9/check "$list" <<'PY'
+import json, pathlib, subprocess, sys
+
+check, listed = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).read_text().splitlines()
+present = {ln.split()[0] for ln in listed if ln.endswith(" present")}
+data = [json.loads(p.read_text()) for p in sorted(check.glob("selsudo_*.json"))]
+for group in sorted({r["group"] for d in data if d["module"][len("selsudo_"):] in present for r in d["roles"]}):
+    value = "".join(f"\\{ord(c):02x}" if c in "\\*()\0" else c for c in group)
+    found = subprocess.run(["ldapsearch", "-x", "-LLL", "-H", "ldapi:///", "-b",
+                            "ou=groups,dc=selsudo,dc=test", f"(&(objectClass=posixGroup)(cn={value}))", "cn"],
+                           capture_output=True, text=True, check=False)
+    if found.returncode == 0 and not found.stdout.strip():
+        print(f"WARNING group {group} is not in LDAP: nobody gets its role, and the targets' Puppet run "
+              f"reports an error. Add it with: demo group add {group}", file=sys.stderr)
+PY
+
+if [ -n "$test_only" ]; then
+    echo "test build passed, nothing published"
+    exit 0
+fi
+# Replace the published files only when every build succeeded.
+for t in el9 el10; do
+    mkdir -p "$files"
+    rm -rf "${files:?}/$t.new"
+    cp -r "/opt/build/$t/work/out/$t" "$files/$t.new"
+    chmod -R a+rX "$files/$t.new"
+    rm -rf "${files:?}/$t"
+    mv "$files/$t.new" "$files/$t"
+done
+install -m 0644 "$list" "$files/roles.list"
+echo "published to $files"

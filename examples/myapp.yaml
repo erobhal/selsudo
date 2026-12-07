@@ -1,0 +1,18 @@
+# Two roles for one application. Module name: selsudo_myapp.
+# No commands lists on purpose: the live tests run arbitrary commands to show that SELinux alone stops the
+# role, so sudo allows ALL here and generate warns. A real role file lists commands (README section 2).
+name: myapp
+roles:
+  appadmin:
+    group: myapp-admins
+    description: Runs myapp, edits its configuration, reads its logs
+    files:
+      - {path: "/etc/myapp(/.*)?", access: manage}
+      - {path: "/var/log/myapp(/.*)?", access: read}
+    services:
+      - {unit: myapp.service, allow: [start, stop, reload, status]}
+  applog:
+    group: myapp-logreaders
+    description: Reads myapp's logs
+    files:
+      - {path: "/var/log/myapp(/.*)?", access: read}

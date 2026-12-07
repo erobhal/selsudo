@@ -1,0 +1,3 @@
+#!/bin/sh
+# Runs selsudo from the source tree (PYTHONPATH=src), as tools/remote.sh sets up.
+exec python3 -m selsudo "$@"

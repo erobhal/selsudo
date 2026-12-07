@@ -1,0 +1,1148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>selsudo Administrator Manual</title>
+<meta name="author" content="selsudo contributors">
+<meta name="description" content="What selsudo does, how every part fits together, and how to run it">
+<style>
+html { font-family: Carlito, Calibri, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #1B232E; }
+h1, h2, h3 { font-family: Caladea, Cambria, serif; color: #1F2A37; }
+h1 { font-size: 22pt; break-before: page; }
+code, pre { font-family: "DejaVu Sans Mono", monospace; }
+pre { background: #1F2A37; color: #EEF1F4; padding: 3mm 4mm; white-space: pre-wrap; }
+table { width: 100%; border-collapse: collapse; }
+th { background: #1F2A37; color: #FFFFFF; text-align: left; }
+td { border-bottom: 0.3mm solid #D5DBE1; vertical-align: top; }
+.note { background: #E6F2F0; } .warn { background: #FBEDE9; }
+</style>
+</head>
+<body>
+
+<section class="cover">
+  <h1>selsudo</h1>
+  <div class="sub">Administrator Manual</div>
+  <div class="meta">
+selsudo 0.8.0
+Rocky Linux 9 and 10, Puppet or OpenVox 8 with puppet-selinux 6
+selsudo contributors
+  </div>
+</section>
+
+<section class="toc"><h1>Contents</h1>
+<ol>
+  <li><a href="#about">About this manual</a></li>
+  <li><a href="#why">What selsudo does, and why</a></li>
+  <li><a href="#parts">The parts, and what kind of thing each one is</a></li>
+  <li><a href="#request">What happens when a member works</a></li>
+  <li><a href="#journey">From role file to server</a></li>
+  <li><a href="#requirements">Requirements</a></li>
+  <li><a href="#rolefile">Writing a role file</a> (<a href="#force">overriding a refusal</a>)</li>
+  <li><a href="#generate">Generating the policy</a></li>
+  <li><a href="#puppet">Deploying with Puppet</a></li>
+  <li><a href="#manual">Deploying without Puppet</a></li>
+  <li><a href="#server">What is on a server, and how to check it</a></li>
+  <li><a href="#check">check</a></li>
+  <li><a href="#operations">Day-to-day operations</a></li>
+  <li><a href="#removal">Removing selsudo</a></li>
+  <li><a href="#troubleshooting">Troubleshooting</a></li>
+  <li><a href="#security">Security model and known limits</a></li>
+  <li><a href="#demo">The demo environment and its web interface</a></li>
+</ol>
+<ul>
+  <li><a href="#appendix-names">Appendix A. Names</a></li>
+  <li><a href="#appendix-tests">Appendix B. Running the tests</a></li>
+  <li><a href="#appendix-checklist">Appendix C. Rollout checklist</a></li>
+</ul>
+</section>
+
+<!-- ===================================================================================== -->
+<h1 id="about">1. About this manual</h1>
+<p>This manual is for administrators who run selsudo. It explains what selsudo does on a server, what its parts
+are, how they get there and in what order, and how to check them. Every file name, output and order shown here
+was taken
+from a real installation on Rocky Linux 9 made with the Puppet module, unless the text says otherwise.</p>
+<p>It also covers setting things up: requirements, writing role files, generating, deploying with or without
+Puppet, everyday changes and removal. For a short reference, see the repository's <code>README.md</code>. The
+design decisions, and the reasons for them, are in <code>docs/DESIGN.md</code>.</p>
+<h2>Conventions</h2>
+<ul>
+  <li>The examples use the role file <code>myapp</code> with the roles <code>appadmin</code>, <code>applog</code>
+      and the full-root role <code>ops</code>, the groups <code>myapp-admins</code>, <code>myapp-logreaders</code>
+      and <code>ops-admins</code>, and the accounts <code>alice</code>, <code>bob</code> and <code>frank</code>.</li>
+  <li><code>el9</code> and <code>el10</code> are the two target platforms, Rocky Linux 9 and 10. Other RHEL 9 and
+      10 compatible distributions should behave the same, but are not tested. To use something else, see "Other
+      operating systems" in chapter 6.</li>
+  <li>Commands that start with <code>#</code> run as root on a target server. Commands that start with
+      <code>$</code> run as an ordinary account. Others run on a workstation or a build host.</li>
+  <li>A <b>target server</b> is a server where selsudo limits root. The <b>build host</b> is where role files
+      are turned into policy. They are different machines.</li>
+</ul>
+<div class="note"><b>The short version</b>You keep using sudo. What selsudo adds is a set of SELinux rules for
+each group, which limits what that group can do as root. Members log in as ordinary, confined users. When they
+run sudo, the command runs as root inside the group's own SELinux domain, and SELinux denies anything the role
+file doesn't grant. The exception is a full-root role, which gets everything apart from what its role file
+denies, and not even that is airtight (see "Two kinds of role" in chapter 2). The only things installed on the servers are SELinux policy and a few plain files, and no
+service runs there to keep them current. Group membership in your directory decides who has a role, and Puppet
+delivers what the role may do.</div>
+
+<!-- ===================================================================================== -->
+<h1 id="why">2. What selsudo does, and why</h1>
+<h2>The problem with sudo alone</h2>
+<p>A sudo rule can limit which commands someone may start, but it has no say over what those commands do once
+they're running as root. Say an administrator is only supposed to restart one application. If any command
+they're allowed to run can open a shell or an editor, they can also read <code>/etc/shadow</code> and every
+private TLS key, act as any other
+account with <code>sudo -u</code>, change sudoers, and switch SELinux off. In practice most sudo rules say
+<code>ALL</code>.</p>
+<h2>What selsudo changes</h2>
+<p>SELinux already controls which files, services and kernel operations each process may use. It goes by the
+process's <i>domain</i> (its type), whichever Unix user the process runs as. Root in an SELinux domain that
+may only touch <code>/etc/myapp</code> can only touch <code>/etc/myapp</code>. selsudo builds on this:</p>
+<ol>
+  <li>A <b>role file</b> per application says which group gets which role, and what each role may touch.</li>
+  <li><code>selsudo generate</code> turns the role file into SELinux policy: one domain per role, and the rules
+      for exactly what the role file lists.</li>
+  <li>The group is mapped to its own SELinux user, so its members are confined from the moment they log in.</li>
+  <li>A sudoers rule per group runs commands as root, but in the role's domain:
+      <code>%myapp-logreaders ALL=(root) ROLE=applog_r TYPE=applog_t SELSUDO_MYAPP_APPLOG</code>, where the
+      alias holds the commands the role file lists.</li>
+</ol>
+<p>SELinux is what actually enforces the limits. The command list adds a second restriction and shows what
+members are expected to run. If a role has no list, or is a full-root role, the rule says <code>ALL</code>.
+Members can then run any command as root, but still only within the role.</p>
+<h2>Two kinds of role</h2>
+<table>
+  <tr><th style="width:24%">Kind</th><th style="width:38%">In the role file</th><th>What root may do</th></tr>
+  <tr><td><b>Allow-list role</b> (the usual kind)</td><td><code>files:</code> and <code>services:</code></td>
+      <td>Only the listed paths and services. Everything else is denied.</td></tr>
+  <tr><td><b>Full-root role</b></td><td><code>full_root: true</code> and <code>deny:</code>,
+      <code>deny_types:</code> or both</td>
+      <td>Everything root may do, apart from the listed paths and types; and it may not switch SELinux off or load a
+      new policy. There are indirect ways to the denied files, for example a cron job or the raw disk.</td></tr>
+</table>
+<p>Use an allow-list role when you know what the job is, such as looking after one application. A full-root role
+is for people who need root anyway, when you still want to keep a few very sensitive files away from them.</p>
+<h2>What does not change</h2>
+<ul>
+  <li>sudo, PAM, SSH and your directory (LDAP, IdM, AD through SSSD, or local groups) stay as they are.</li>
+  <li>Accounts outside the role groups are not affected: they log in as before (<code>unconfined_u</code>).</li>
+  <li>Root's own logins, services and cron jobs are not affected.</li>
+  <li>No daemon, agent or script of selsudo's own runs on the servers.</li>
+</ul>
+
+<!-- ===================================================================================== -->
+<h1 id="parts">3. The parts, and what kind of thing each one is</h1>
+<p>selsudo has quite a few moving parts: a YAML file, a Python command, SELinux policy modules, users, roles and
+types, a Puppet module and some plain files. Several have similar names, so refer back to this chapter if you
+lose track.</p>
+<h2>On the build host</h2>
+<table>
+  <tr><th style="width:27%">Part</th><th style="width:20%">Kind</th><th>What it is</th></tr>
+  <tr><td>Role file, e.g. <code>myapp.yaml</code></td><td>YAML file, written by you</td><td>Which roles exist, the
+      group of each, and what each may touch. Kept in version control and reviewed like code.</td></tr>
+  <tr><td><code>selsudo generate</code></td><td>Command (Python 3, PyYAML)</td><td>Reads one role file and writes
+      SELinux policy and plain files into <code>out/&lt;target&gt;/</code>. Runs in a build container.</td></tr>
+  <tr><td><code>selsudo lint</code></td><td>Command (Python 3, PyYAML)</td><td>Checks all role files together (names,
+      groups, role names, relabeled paths) and writes <code>roles.list</code> for <code>selsudo::site</code>.</td></tr>
+  <tr><td><code>selsudo web</code></td><td>Command (Python 3, optional)</td><td>An editor for role files in a browser,
+      writing to git or a directory (chapter 17). Not needed to use selsudo.</td></tr>
+  <tr><td>Build container <code>selsudo-build-el9</code>, <code>-el10</code></td><td>Container image, from
+      <code>build/Dockerfile</code></td><td>Rocky Linux with <code>selinux-policy-devel</code>, so the policy is
+      compiled against the target platform's own policy. Servers need no compiler.</td></tr>
+  <tr><td><code>out/el9/</code>, <code>out/el10/</code></td><td>Directory of generated files</td><td>Everything
+      a server needs, per platform (chapter 8). Committed to the Puppet control repository.</td></tr>
+</table>
+<h2>In Puppet</h2>
+<table>
+  <tr><th style="width:27%">Part</th><th style="width:20%">Kind</th><th>What it is</th></tr>
+  <tr><td><code>selsudo</code></td><td>Puppet module</td><td>From <code>puppet/selsudo</code> in the
+      repository. Only Puppet resources: no scripts and no <code>exec</code> of its own.</td></tr>
+  <tr><td><code>selsudo::site</code></td><td>Puppet class (once per server)</td><td>Declares
+      <code>selsudo::login</code> and one <code>selsudo::roles</code> per line of <code>roles.list</code>.</td></tr>
+  <tr><td><code>selsudo::login</code></td><td>Puppet class (once per server)</td><td>Installs what every role file
+      shares: the login module, the three guards, the sudoers include and the directory for the rules.</td></tr>
+  <tr><td><code>selsudo::roles</code></td><td>Puppet defined type (once per role file)</td><td>Installs one role
+      file's output: its policy module, labels, login contexts, group mappings and sudoers rules. Its title is
+      the role file's <code>name</code>.</td></tr>
+  <tr><td><code>puppet-selinux</code></td><td>Puppet module from Vox Pupuli (6.x)</td><td>Provides
+      <code>selinux::module</code>, <code>selinux::login</code> and <code>selinux::exec_restorecon</code>, which
+      the selsudo module uses.</td></tr>
+  <tr><td><code>selmodule</code></td><td>Puppet resource type, built into Puppet and OpenVox
+      (<code>selinux_core</code>)</td><td>Installs the guards, which are CIL files.</td></tr>
+</table>
+<h2>On a target server</h2>
+<table>
+  <tr><th style="width:27%">Part</th><th style="width:20%">Kind</th><th>What it is</th></tr>
+  <tr><td><code>selsudo_login</code></td><td>SELinux policy module (<code>.pp</code>, compiled)</td><td>The login role
+      <code>selsudo_login_r</code> and login domain <code>selsudo_login_t</code> that every role member logs in to,
+      the attributes the guards use, and the type of <code>/etc/sudo.conf</code>. One per server.</td></tr>
+  <tr><td><code>selsudo_login_guard</code></td><td>SELinux CIL module (text, one constraint)</td><td>sudo may never run
+      anything in the login domain.</td></tr>
+  <tr><td><code>selsudo_role_guard</code></td><td>SELinux CIL module</td><td>Allow-list role domains may not read
+      <code>etc_t</code> files.</td></tr>
+  <tr><td><code>selsudo_deny_guard</code></td><td>SELinux CIL module</td><td>Full-root domains may not touch their
+      deny paths, relabel them, or change SELinux.</td></tr>
+  <tr><td><code>selsudo_myapp</code></td><td>SELinux policy module (<code>.pp</code>)</td><td>The roles of one role
+      file: their domains, SELinux users and rules, and the types of their paths.</td></tr>
+  <tr><td><code>appadmin_u</code></td><td>SELinux user</td><td>What a group's members are mapped to. Holds two SELinux
+      roles: <code>selsudo_login_r</code> and <code>appadmin_r</code>. Declared inside the role module.</td></tr>
+  <tr><td><code>appadmin_r</code></td><td>SELinux role</td><td>Permits the domain <code>appadmin_t</code>.</td></tr>
+  <tr><td><code>appadmin_t</code></td><td>SELinux domain (a type for processes)</td><td>What the commands of the role run
+      in. The rules say what it may touch.</td></tr>
+  <tr><td><code>selsudo_etc_myapp_t</code></td><td>SELinux file type</td><td>The new type of <code>/etc/myapp</code>, so the
+      role's access reaches that directory and nothing else.</td></tr>
+  <tr><td><code>%myapp-admins → appadmin_u</code></td><td>SELinux login mapping (<code>semanage login</code>)</td><td>Members
+      of the group log in as <code>appadmin_u</code>.</td></tr>
+  <tr><td><code>/etc/selinux/targeted/contexts/users/appadmin_u</code></td><td>Plain file (login contexts)</td><td>Tells
+      sshd, login and cron which role and domain a session of <code>appadmin_u</code> starts in.</td></tr>
+  <tr><td><code>/etc/sudoers.d/selsudo</code></td><td>sudoers file</td><td>One line:
+      <code>#includedir /etc/selsudo/sudoers.d</code>.</td></tr>
+  <tr><td><code>/etc/selsudo/sudoers.d/selsudo_myapp_appadmin_myapp_admins</code></td><td>sudoers file, one per
+      group</td><td>The rule <code>%myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL</code>; with a
+      <code>commands</code> list, a <code>Cmnd_Alias</code> line and the alias in place of <code>ALL</code>.</td></tr>
+  <tr><td><code>/etc/selsudo/selsudo_myapp.json</code></td><td>JSON file (check file)</td><td>What the role file
+      produced: roles, groups, users, labels. Read by Puppet when the catalog is compiled, and by
+      <code>check</code>.</td></tr>
+  <tr><td><code>/usr/share/selinux/selsudo/*.cil</code></td><td>Plain files</td><td>Copies of the three guards, from
+      which <code>selmodule</code> installs them.</td></tr>
+  <tr><td><code>check.py</code></td><td>Command (one Python file, standard library only)</td><td>A read-only report on
+      a server (chapter 12). Copied to the server; not installed by the Puppet module.</td></tr>
+</table>
+<h2>Names that look alike</h2>
+<table>
+  <tr><th style="width:34%">Name</th><th>What it is</th></tr>
+  <tr><td><code>selsudo</code></td><td>Three things: the project, the command (<code>selsudo generate</code>,
+      <code>python3 -m selsudo</code>) and the Puppet module. Never an SELinux module: those all have an
+      underscore, <code>selsudo_…</code>.</td></tr>
+  <tr><td><code>selsudo::login</code> and <code>selsudo_login</code></td><td><code>selsudo::login</code> (two colons) is
+      the Puppet class. <code>selsudo_login</code> (underscore) is the SELinux policy module the class installs.
+      <code>selsudo_login_r</code> and <code>selsudo_login_t</code> are the SELinux role and domain inside that
+      module.</td></tr>
+  <tr><td><code>selsudo_login_guard</code></td><td>A separate SELinux module (CIL), installed by the same class. Not
+      part of <code>selsudo_login</code>, and listed on its own by <code>semodule</code>.</td></tr>
+  <tr><td><code>selsudo::roles</code> and <code>selsudo_myapp</code></td><td><code>selsudo::roles { 'myapp': }</code> is
+      the Puppet declaration for the role file <code>myapp</code>. <code>selsudo_myapp</code> is the SELinux module
+      it installs.</td></tr>
+  <tr><td><code>selsudo_role_guard</code> and <code>selsudo_role_domain</code></td><td>The first is an SELinux module
+      (CIL). The second is an SELinux attribute (a label on a group of types) that the guard refers to.</td></tr>
+  <tr><td><code>.pp</code></td><td>Two unrelated file types. <code>selsudo_myapp.pp</code> in <code>out/</code> is a
+      compiled SELinux policy package. <code>login.pp</code> and <code>roles.pp</code> in the Puppet module are
+      Puppet manifests (source code).</td></tr>
+  <tr><td>role</td><td>Three meanings. A <i>role</i> in a role file (<code>appadmin</code>); the SELinux role
+      generated for it (<code>appadmin_r</code>); and, unrelated, the "roles and profiles" pattern in Puppet.</td></tr>
+  <tr><td>user</td><td>A Linux account (<code>alice</code>) is not an SELinux user (<code>appadmin_u</code>). Many
+      accounts map to one SELinux user through their group.</td></tr>
+  <tr><td>module</td><td>An SELinux policy module (<code>semodule -l</code>), a Puppet module
+      (<code>selsudo</code>, <code>puppet-selinux</code>) or a Python module (<code>selsudo.policy</code>).</td></tr>
+  <tr><td><code>check</code> and the check file</td><td><code>check.py</code> is the command. The check file
+      <code>selsudo_myapp.json</code> is its input, written by <code>generate</code>.</td></tr>
+  <tr><td>guard</td><td>An SELinux <i>constraint</i>: a rule that SELinux checks on top of the allow rules. It
+  can only take access away. selsudo has three, each in its own CIL module.</td></tr>
+</table>
+<div class="note"><b>Why the guards are separate CIL modules</b>A <code>.pp</code> module compiled from
+<code>.te</code> source cannot hold constraints; CIL can. And the guards must take away access that the base
+policy grants every domain, which an allow rule cannot do. The guards never change between role files or
+selsudo versions, because Puppet's <code>selmodule</code> installs a CIL module by name and would not notice a
+changed one.</div>
+
+<!-- ===================================================================================== -->
+<h1 id="request">4. What happens when a member works</h1>
+<p>Here is what happens, step by step, when someone runs a command. The output is from the test
+installation.</p>
+<h2>1. Login</h2>
+<p>Alice is in the group <code>myapp-admins</code>. She logs in over SSH. <code>pam_selinux</code> asks SELinux
+which SELinux user her login maps to: the mapping <code>%myapp-admins → appadmin_u</code> matches. The login
+contexts file for <code>appadmin_u</code> says that a session started by <code>sshd</code> runs in
+<code>selsudo_login_r:selsudo_login_t</code>.</p>
+<pre>$ id
+uid=1001(alice) gid=1004(alice) groups=1004(alice),1001(myapp-admins) context=appadmin_u:selsudo_login_r:selsudo_login_t:s0-s0:c0.c1023</pre>
+<p><code>selsudo_login_t</code> is an ordinary unprivileged user domain, much like <code>staff_t</code>: she can
+work in her home directory, read most of the system, ping, and use <code>systemctl --user</code>.</p>
+<h2>2. sudo</h2>
+<pre>$ sudo -l
+User alice may run the following commands on el9:
+    (root) ROLE=appadmin_r TYPE=appadmin_t ALL
+$ sudo id -Z
+appadmin_u:appadmin_r:appadmin_t:s0-s0:c0.c1023</pre>
+<p>sudo finds the rule for her group and starts the command as root (uid 0), with the SELinux role
+<code>appadmin_r</code> and domain <code>appadmin_t</code>. sudo does this through its helper <code>sesh</code>,
+which is why the role domains may read <code>/etc/sudo.conf</code> (it has the type
+<code>selsudo_sudo_conf_t</code> while selsudo is installed).</p>
+<h2>3. Every access is decided by SELinux</h2>
+<pre>$ sudo cat /etc/myapp/app.conf
+conf
+$ sudo cat /etc/shadow
+/bin/cat: /etc/shadow: Permission denied
+$ sudo systemctl restart sshd
+Failed to restart sshd.service: Access denied
+$ sudo -r unconfined_r -t unconfined_t id
+sudo: appadmin_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 is not a valid context</pre>
+<ul>
+  <li><code>/etc/myapp</code> has the type <code>selsudo_etc_myapp_t</code>, and the role module lets
+      <code>appadmin_t</code> manage it.</li>
+  <li><code>/etc/shadow</code> has the type <code>shadow_t</code>; nothing lets <code>appadmin_t</code> read it.
+      Root's permission bits do not matter: SELinux is checked as well, and denies.</li>
+  <li>systemd asks SELinux before it starts or stops a unit. <code>sshd.service</code> has the type
+      <code>sshd_unit_file_t</code>, which the role may not control.</li>
+  <li>The SELinux user <code>appadmin_u</code> holds only <code>selsudo_login_r</code> and <code>appadmin_r</code>,
+      so asking sudo for another role is refused.</li>
+</ul>
+<h2>4. The denial is logged</h2>
+<pre># ausearch --input-logs -m avc,user_avc -ts recent -i
+avc:  denied  { read } for  comm=cat scontext=appadmin_u:appadmin_r:appadmin_t:s0-s0:c0.c1023
+      tcontext=system_u:object_r:shadow_t:s0 tclass=file</pre>
+<p><code>scontext</code> is who tried (the role's domain), <code>tcontext</code> what was denied (the file's
+type), <code>tclass</code> what kind of object.</p>
+<h2>A full-root role</h2>
+<p>Frank is in <code>ops-admins</code>, whose role <code>ops</code> has <code>full_root: true</code> and denies
+<code>/etc/shadow</code> and <code>/etc/myapp-secret(/.*)?</code>. He logs in confined in the same way, and
+<code>sudo</code> takes him to <code>ops_t</code>:</p>
+<pre>$ sudo id -Z
+ops_u:ops_r:ops_t:s0-s0:c0.c1023
+$ sudo head -1 /root/.bashrc
+# .bashrc
+$ sudo cat /etc/shadow
+/bin/cat: /etc/shadow: Permission denied
+$ sudo ls /etc/myapp-secret
+/bin/ls: cannot open directory '/etc/myapp-secret': Permission denied
+$ sudo setenforce 0
+/sbin/setenforce:  security_setenforce() failed:  Permission denied</pre>
+<h2>Who has a role, and what the role may do</h2>
+<p>Who has a role and what the role allows are managed separately:</p>
+<table>
+  <tr><th style="width:30%">What</th><th style="width:35%">Changed where</th><th>Takes effect</th></tr>
+  <tr><td>Who has a role</td><td>Group membership in your directory</td><td>At the person's next login. Nothing is
+      deployed.</td></tr>
+  <tr><td>What a role may do</td><td>The role file, then <code>generate</code> and Puppet</td><td>On the next Puppet run
+      on each server.</td></tr>
+</table>
+
+<!-- ===================================================================================== -->
+<h1 id="journey">5. From role file to server</h1>
+<pre>role file (git)
+   │  selsudo generate, in the build container for each platform
+   ▼
+out/el9/  out/el10/          policy modules, guards, contexts files, check file
+   │  committed to the Puppet control repository, as files of a module
+   ▼
+Puppet server                compiles the catalog; reads the check file with file()
+   │  puppet agent on each target server, every run
+   ▼
+target server                modules → guards → labels → contexts → mappings → sudoers rules</pre>
+<h2>The order on a server, and why</h2>
+<p>This is the order of the first Puppet run in the test installation, taken from Puppet's log:</p>
+<table>
+  <tr><th style="width:5%">#</th><th style="width:40%">Resource</th><th>Why here</th></tr>
+  <tr><td>1</td><td><code>File[/usr/share/selinux/selsudo]</code>, <code>File[/etc/selsudo]</code>,
+      <code>File[/etc/selsudo/sudoers.d]</code>, <code>File[/etc/sudoers.d/selsudo]</code></td><td>Directories, and the
+      include line. The rules directory is still empty, so the include gives nobody anything yet.</td></tr>
+  <tr><td>2</td><td>The three guard files in <code>/usr/share/selinux/selsudo/</code></td><td>Sources for step 4.</td></tr>
+  <tr><td>3</td><td><code>Selinux::Module[selsudo_login]</code></td><td>The login module: the guards refer to its types and
+      attributes.</td></tr>
+  <tr><td>4</td><td><code>Selmodule[selsudo_login_guard]</code>, <code>[selsudo_role_guard]</code>,
+      <code>[selsudo_deny_guard]</code></td><td>Before any group is mapped, so a mapped member is never without a
+      guard.</td></tr>
+  <tr><td>5</td><td>Login contexts files and the check file</td><td>A mapping is only useful with its contexts file.</td></tr>
+  <tr><td>6</td><td><code>Selinux::Module[selsudo_myapp]</code></td><td>The role module, after the login module it
+      depends on. It declares the SELinux users, so it must come before the mappings that name them.</td></tr>
+  <tr><td>7</td><td><code>Selinux::Exec_restorecon</code> for <code>/etc/sudo.conf</code> and each path in the check
+      file's <code>relabel</code> list</td><td>The new types only reach existing files once they are relabeled. Only
+      when a label differs from its rule. The paths are checked when the module changes;
+      <code>/etc/sudo.conf</code> is checked on every run.</td></tr>
+  <tr><td>8</td><td><code>Selinux_login[%myapp-admins]</code>, then that group's sudoers rule; the same for each
+      group</td><td>The sudoers rule only once its mapping exists. A <code>ROLE=</code> rule for an unmapped group
+      would give unrestricted root through <code>sudo -r unconfined_r</code>.</td></tr>
+</table>
+<p>Running Puppet again changes nothing (exit code 0). Removal with <code>ensure =&gt; absent</code> goes in the
+opposite order: sudoers rules, then mappings, then modules, and the guards last. The old labels are
+restored.</p>
+<div class="note"><b>How puppet-selinux installs a .pp module</b><code>selinux::module</code> copies the
+<code>.pp</code> file to <code>/opt/puppetlabs/puppet/cache/puppet-selinux/modules/</code> and installs it with
+<code>semodule</code> through an <code>exec</code> of its own (<code>Exec[install-module-selsudo_myapp]</code> in the
+log). That <code>exec</code> belongs to <code>puppet-selinux</code>; the selsudo module has none. The module is
+reinstalled whenever the file changes.</div>
+
+<!-- ===================================================================================== -->
+<h1 id="requirements">6. Requirements</h1>
+<h2>Target servers</h2>
+<ul>
+  <li>Rocky Linux 9 or 10 with SELinux enforcing and the <code>targeted</code> policy. Tested with
+      <code>selinux-policy-targeted-38.1.86</code> and <code>sudo-1.9.17p2</code> on Rocky 9.</li>
+  <li>sudo as shipped by the distribution (built with SELinux support).</li>
+  <li><code>python3</code> for <code>check</code>. Nothing else: no compiler, no
+      <code>selinux-policy-devel</code>, no setools.</li>
+  <li>One account per person on these servers (chapter 16).</li>
+</ul>
+<h2 id="other-os">Other operating systems</h2> <p>Rocky Linux is what selsudo is tested on, but you can add
+other systems. They need SELinux in enforcing mode with a policy based on the reference policy, the policy
+development files, sudo with SELinux support, pam_selinux and systemd.</p> <ul> <li><b>RHEL and its rebuilds,
+version 9 or 10:</b> mostly a matter of changing the base image in <code>build/Dockerfile</code> and the VM
+image used by the tests.</li> <li><b>Fedora or a new major version:</b> you also need to name the new target,
+add it to the build, test and Puppet files, and check the lists of types and paths in <code>policy.py</code> and
+<code>model.py</code> against the new policy.</li> <li><b>Debian, Ubuntu and others:</b> a real porting job,
+since the code expects the <code>targeted</code> policy and the tooling uses <code>dnf</code>.</li> </ul> <p>The
+steps are described in the repository's <code>README.md</code>, under "Adding another operating system".
+Whatever you add, don't use it until the live tests pass on it. A policy that compiles may still fail to confine
+a role.</p> <h2>Groups</h2>
+<ul>
+  <li>One group per role. Local groups and groups from LDAP or IdM through SSSD work alike, as secondary and as
+      primary group (both tested).</li>
+  <li>A person in at most one role group per server.</li>
+</ul>
+<h2>Build host</h2>
+<ul>
+  <li>Docker or Podman, and a checkout of the selsudo repository.</li>
+</ul>
+<h2>Puppet</h2>
+<ul>
+  <li>Puppet or OpenVox 8; tested with OpenVox 8, masterless and with an OpenVox server.</li>
+  <li><code>puppet-selinux</code> 6.x (tested with 6.1.0) and <code>puppetlabs-stdlib</code>.</li>
+  <li>The <code>selsudo</code> module from <code>puppet/selsudo</code> in your control repository.</li>
+</ul>
+
+<!-- ===================================================================================== -->
+<h1 id="rolefile">7. Writing a role file</h1>
+<p>You'd normally write one role file per application. It can define several roles, and each file becomes one
+SELinux module, <code>selsudo_&lt;name&gt;</code>.</p>
+<pre>name: myapp                                  # module selsudo_myapp
+roles:
+  appadmin:                                  # appadmin_r, appadmin_t, SELinux user appadmin_u
+    group: myapp-admins
+    description: Runs myapp and edits its configuration
+    files:
+      - {path: "/etc/myapp(/.*)?", access: manage}
+      - {path: "/var/log/myapp(/.*)?", access: read}
+    services:
+      - {unit: myapp.service, allow: [start, stop, reload, status]}
+  applog:
+    group: myapp-logreaders
+    files:
+      - {path: "/var/log/myapp(/.*)?", access: read}
+    commands:                                # what members may run through sudo
+      - /usr/bin/less
+      - /usr/bin/tail -n 200 /var/log/myapp/*
+  ops:
+    group: ops-admins
+    full_root: true
+    deny:
+      - /etc/shadow
+      - "/etc/myapp-secret(/.*)?"</pre>
+<h2>Keys</h2>
+<table>
+  <tr><th style="width:18%">Key</th><th style="width:14%">Required</th><th>Meaning and rules</th></tr>
+  <tr><td><code>name</code></td><td>yes</td><td>Gives the module <code>selsudo_&lt;name&gt;</code>. Lower-case letters,
+      digits and single underscores, starting with a letter, at most 30 characters. <code>login</code>,
+      <code>login_guard</code> and names starting with <code>selsudo</code> are reserved.</td></tr>
+  <tr><td><code>roles</code></td><td>yes</td><td>One or more roles, keyed by role name (same rules; no
+      <code>selsudo</code> prefix). The name gives <code>&lt;role&gt;_r</code>, <code>&lt;role&gt;_t</code> and
+      <code>&lt;role&gt;_u</code>, which must not exist already in the target policy.</td></tr>
+  <tr><td><code>group</code></td><td>yes</td><td>The Linux group whose members get the role; one group per role.</td></tr>
+  <tr><td><code>description</code></td><td>no</td><td>One line of text, written into the module as a comment.</td></tr>
+  <tr><td><code>files</code></td><td>allow-list roles</td><td>A list of <code>{path, access}</code>.</td></tr>
+  <tr><td><code>services</code></td><td>allow-list roles</td><td>A list of <code>{unit, allow}</code>.</td></tr>
+  <tr><td><code>commands</code></td><td>no (allow-list roles)</td><td>The programs members may run through sudo,
+      optionally with fixed arguments. Without it the sudoers rule says <code>ALL</code> and
+      <code>generate</code> warns. See below.</td></tr>
+  <tr><td><code>full_root</code></td><td>no</td><td><code>true</code> for a full-root role. It then has no
+      <code>files</code>, <code>services</code> or <code>commands</code>.</td></tr>
+  <tr><td><code>deny</code></td><td>full-root roles</td><td>Paths the role may not touch.</td></tr>
+  <tr><td><code>deny_types</code></td><td>full-root roles</td><td>Existing SELinux types the role may not touch, also in
+      files made later (for example <code>user_tmp_t</code>). A full-root role needs <code>deny</code>,
+      <code>deny_types</code> or both.</td></tr>
+</table>
+<p>An allow-list role must grant at least one file or service. A list key left empty (<code>files</code>,
+<code>services</code>, <code>deny</code>, <code>deny_types</code> or <code>commands</code> with nothing after it, which
+YAML reads as null) is an error, not an empty list; write <code>[]</code> for an empty list.</p>
+<h2>Paths</h2>
+<ul>
+  <li>Literal: letters, digits and <code>. _ @ + -</code> between slashes. No wildcards, no <code>.</code> or
+      <code>..</code>.</li>
+  <li><code>(/.*)?</code> at the end means the directory and everything below it; without it, one file.</li>
+  <li>For allow-list roles, the path must lie below <code>/etc</code>, <code>/opt</code>, <code>/srv</code>,
+      <code>/var/cache</code>, <code>/var/lib</code>, <code>/var/log</code> or <code>/var/spool</code>, unless
+      forced (see "Overriding a refusal" below).</li>
+</ul>
+<h2>Labels: why a path gets a type of its own</h2>
+<p>SELinux grants access to types, not paths. If you gave a role <code>etc_t</code> so that it could reach
+<code>/etc/myapp</code>, it could reach every <code>etc_t</code> file, which is most of <code>/etc</code>.
+selsudo therefore handles it like this:</p>
+<ul>
+  <li>A path whose type is <b>generic</b> (<code>etc_t</code>, <code>var_t</code>, <code>var_log_t</code>,
+      <code>var_lib_t</code>, <code>usr_t</code>, <code>bin_t</code> and a few more) gets a type of its own,
+      <code>selsudo_&lt;path&gt;_t</code>, through a file context rule in the role module. <code>/etc/myapp</code>
+      becomes <code>selsudo_etc_myapp_t</code>.</li>
+  <li>A path with a <b>specific</b> type keeps it, and the role gets that type wherever it is used.
+      <code>generate</code> says so in a note.</li>
+  <li>A unit file whose type is the generic <code>systemd_unit_file_t</code> gets
+      <code>selsudo_&lt;unit&gt;_unit_t</code>, in both <code>/etc/systemd/system</code> and
+      <code>/usr/lib/systemd/system</code>.</li>
+</ul>
+<p>On the server, the rules are visible with <code>semanage fcontext -l</code>:</p>
+<pre># semanage fcontext -l | grep selsudo
+/etc/myapp(/.*)?                        all files      system_u:object_r:selsudo_etc_myapp_t:s0
+/etc/myapp-secret(/.*)?                 all files      system_u:object_r:selsudo_etc_myapp_secret_t:s0
+/etc/sudo\.conf                         regular file   system_u:object_r:selsudo_sudo_conf_t:s0
+/etc/systemd/system/myapp\.service      regular file   system_u:object_r:selsudo_myapp_unit_t:s0
+/usr/lib/systemd/system/myapp\.service  regular file   system_u:object_r:selsudo_myapp_unit_t:s0
+/var/log/myapp(/.*)?                    all files      system_u:object_r:selsudo_var_log_myapp_t:s0</pre>
+<div class="warn"><b>A relabeled path can affect a service</b>A service that reached the files through the
+generic type, and has no rule for the new one, may lose access. <code>generate</code> prints a note for every
+relabeled path. Applications confined by their own SELinux policy usually have specific types already and are
+not relabeled.</div>
+<h2>Access levels and services</h2>
+<table>
+  <tr><th style="width:14%">Access</th><th style="width:43%">On a tree <code>path(/.*)?</code></th><th>On a single file</th></tr>
+  <tr><td><code>read</code></td><td>List directories, read files and symbolic links</td><td>Read</td></tr>
+  <tr><td><code>append</code></td><td>As read, and append to files</td><td>Read and append</td></tr>
+  <tr><td><code>manage</code></td><td>Create, change, rename and delete files, directories and links</td><td>Read, rewrite
+      in place and change attributes; not create or delete</td></tr>
+</table>
+<p><code>unit</code> is a systemd service ending in <code>.service</code>; <code>allow</code> is any of
+<code>start</code>, <code>stop</code>, <code>reload</code>, <code>status</code>, <code>enable</code>,
+<code>disable</code>. A role with <code>services</code> also gets <code>systemctl</code> itself; one without
+cannot run <code>systemctl</code> at all (<i>sesh: unable to execute /bin/systemctl</i>).</p>
+<h2>Commands</h2>
+<p><code>commands</code> becomes the command list of the role's sudoers rule, a <code>Cmnd_Alias</code> named
+<code>SELSUDO_&lt;NAME&gt;_&lt;ROLE&gt;</code>. Each entry is an absolute program path, optionally with fixed
+arguments separated by single spaces; <code>*</code> and <code>?</code> match as in sudoers. Characters sudoers
+gives a meaning of its own (<code>, : = \ # " !</code>) are refused, so a role file cannot write a rule of its
+own.</p>
+<ul>
+  <li>The <code>systemctl</code> commands of <code>services</code> are added automatically, with and without
+      <code>.service</code> (<code>systemctl start myapp.service</code> and <code>systemctl start myapp</code>),
+      and <code>restart</code> when both <code>start</code> and <code>stop</code> are allowed. A role with only
+      services may write <code>commands: []</code>. An empty <code>commands:</code> (null) is an error: it could
+      easily be meant as "no list", which would mean <code>ALL</code>.</li>
+  <li>With a list, <code>systemctl enable</code> and <code>disable</code> work through sudo only for the role's
+      own units. Without one, a role with services can switch any unit on or off at boot (systemd does not ask
+      SELinux there).</li>
+  <li>A program that can start a shell (<code>vi</code>, <code>less</code>, <code>bash</code>) gives the member
+      that shell, inside the role's domain. From it the role can run what its domain allows, the
+      <code>systemctl enable</code> of any unit included.</li>
+  <li>Check what a member may run on a server: <code>sudo -l -U &lt;account&gt;</code> as root.</li>
+</ul>
+<h2>What generate refuses</h2>
+<table>
+  <tr><th style="width:30%">Refusal</th><th>Why</th></tr>
+  <tr><td>Paths outside the application directories</td><td><code>/usr</code>, <code>/run</code>, <code>/boot</code>,
+      home directories and so on hold code root runs.</td></tr>
+  <tr><td>Sensitive paths, and trees that contain one</td><td><code>/etc/shadow</code>, <code>/etc/passwd</code>,
+      <code>/etc/sudoers*</code>, PAM, SSH, SELinux, cron, systemd, <code>/etc/sysconfig</code>,
+      <code>/etc/logrotate.d</code>, package sources, <code>/etc/krb5.conf</code> and more (the full list is
+      <code>SENSITIVE_DIRS</code> in <code>model.py</code>): access there leads to root outside the role.</td></tr>
+  <tr><td>System directories (<code>/etc</code>, <code>/var/lib</code> …)</td><td>A type of their own would relabel them
+      for the whole system.</td></tr>
+  <tr><td>Sensitive types (<code>shadow_t</code>, <code>cert_t</code>, <code>*_key_t</code>, <code>*_exec_t</code> …)</td>
+      <td>A kept type reaches every file of the type: <code>cert_t</code> would give every private TLS key.</td></tr>
+  <tr><td>Form errors</td><td>Unknown keys, patterns, <code>..</code>, a group in two roles, a type name clash
+      (<code>/etc/my-app</code> and <code>/etc/my_app</code>).</td></tr>
+</table>
+<h2 id="force">Overriding a refusal: generate --force</h2>
+<p>Apart from form errors, these refusals are there for safety. Sometimes, though, a job does need something on
+the list. <code>selsudo generate --force</code> turns every safety refusal into a <code>WARNING</code> and
+builds anyway.</p>
+<pre>$ selsudo generate --force roles/admin.yaml
+WARNING roles/sysadmin/files/0: /etc/shadow starts with /etc/shadow; access there leads to root outside the role; accepted with --force
+WARNING roles/sysadmin/files/0: /etc/shadow keeps its type shadow_t, accepted with --force. The role gets read on every file with shadow_t on the system, not only on /etc/shadow.</pre>
+<table>
+  <tr><th style="width:32%">Forced path</th><th>What happens</th></tr>
+  <tr><td>Generic type, e.g. <code>/etc/sysconfig/myapp</code></td><td>Relabeled as usual. Services that read it as
+      <code>etc_t</code> may stop working.</td></tr>
+  <tr><td>Sensitive type, e.g. <code>/etc/shadow</code></td><td>Keeps its type; the role gets that access on every file of
+      the type (<code>/etc/gshadow</code> and the backups too).</td></tr>
+  <tr><td>System directory, e.g. <code>/etc(/.*)?</code></td><td>Never relabeled; keeps its type, and the role reaches every
+      file of that type. A role given <code>etc_t</code> this way is left out of <code>selsudo_role_guard</code>.
+      Files below it with types of their own (<code>/etc/hostname</code> is <code>hostname_etc_t</code>) are not
+      covered.</td></tr>
+</table>
+<p>Every exception is written into the module's <code>.te</code> file and into <code>"forced"</code> in the
+check file. <code>check</code> then reports each one as a <code>WARN</code> every time it runs, so you can see
+on the server that the build was forced. The flag covers every warning in that run, so read them each time, and
+don't make <code>--force</code> the default in a publishing script.</p>
+<h2>Full-root roles</h2>
+<ul>
+  <li>The domain is unconfined (<code>unconfined_domain</code>), as ordinary root is. Members still log in confined
+      and reach it through sudo.</li>
+  <li>It may not read, write, list, move, delete or relabel (<code>chcon</code>) its deny paths; <code>ls -l</code>
+      still shows that a denied file exists. It may not run <code>setenforce</code>, change booleans or load a policy
+      (<code>semodule</code>).</li>
+  <li>Deny paths need no <code>--force</code>: denying is never unsafe. A generic path gets a type of its own; a path
+      with a specific type is denied with its type, which reaches further (<code>/etc/shadow</code> also denies
+      <code>/etc/gshadow</code>). System directories are refused.</li>
+  <li>What depends on a denied file stops too: with <code>/etc/shadow</code> denied, the role cannot add accounts or set
+      passwords (<code>useradd</code>, <code>passwd</code> write it).</li>
+  <li>On a server with several full-root roles, each is denied the deny paths of all of them: the deny guard is one
+      fixed module that knows only the attributes <code>selsudo_deny_domain</code> and
+      <code>selsudo_denied_type</code>.</li>
+  <li><b>A type instead of a path</b> (<code>deny_types</code>): for files made after the install under names not
+      known in advance, such as a Kerberos cache <code>/tmp/krb5cc_&lt;uid&gt;</code> that is renewed at each
+      login. A path rule only applies to files that exist; a new file gets its type from the process and directory
+      that make it. Denying the type covers every such file, wherever and whenever it is made, but also everything
+      else with that type: <code>user_tmp_t</code> is every user's file in <code>/tmp</code>. Look the type up with
+      <code>ls -Z</code> on a server first. Types the role's shell needs (<code>bin_t</code>, <code>etc_t</code>, ...)
+      are refused.</li>
+</ul>
+
+<!-- ===================================================================================== -->
+<h1 id="generate">8. Generating the policy</h1>
+<h2>Build the images</h2>
+<pre>git clone &lt;repository URL&gt; &amp;&amp; cd selsudo
+docker build --build-arg EL=9  -t selsudo-build-el9  - &lt; build/Dockerfile
+docker build --build-arg EL=10 -t selsudo-build-el10 - &lt; build/Dockerfile</pre>
+<p>Any image name works; these are the names the repository's own tools use (<code>tools/lab.sh build</code>
+makes the same images). Rebuild after a minor release of the platform, so the policy you compile against matches the
+servers.</p>
+<h2>Generate</h2>
+<pre>for el in 9 10; do
+  docker run --rm -v "$PWD":/workspace -w /workspace -e PYTHONPATH=/workspace/src \
+    selsudo-build-el$el python3 -m selsudo generate roles/myapp.yaml -o out
+done</pre>
+<p>The target is detected from the container. Several role files may share one output directory: apart from
+the shared login files, which are identical for all role files, every file is named after its module.</p>
+<pre>out/el9/
+├── policy/selsudo_login.pp            # login module, shared
+├── policy/selsudo_login_guard.cil     # guard: sudo never into the login domain
+├── policy/selsudo_role_guard.cil      # guard: allow-list roles never read etc_t
+├── policy/selsudo_deny_guard.cil      # guard: full-root roles never reach their deny paths
+├── policy/selsudo_myapp.pp            # the roles of this file and their SELinux users
+├── policy/*.te *.fc *.if              # the sources, for review
+├── contexts/users/appadmin_u          # login contexts, one per role
+├── semanage/selsudo_myapp.logins      # group mappings, for installs without Puppet
+├── sudoers/selsudo_myapp              # one rule per role, for installs without Puppet
+└── check/selsudo_myapp.json           # read by Puppet and by check</pre>
+<h2>Output lines</h2>
+<table>
+  <tr><th style="width:14%">Prefix</th><th>Meaning</th></tr>
+  <tr><td><code>NOTE</code></td><td>A decision a reviewer should see: a relabeled path, a kept type, rules below a tree
+      that keep their own types.</td></tr>
+  <tr><td><code>WARNING</code></td><td>A safety refusal accepted with <code>--force</code>, or an allow-list role
+      without <code>commands</code> (its sudoers rule says <code>ALL</code>).</td></tr>
+  <tr><td><code>ERROR</code></td><td>The role file is refused. Nothing usable is written, and what was published before
+      stays as it was.</td></tr>
+</table>
+<h2>Reviewing the output</h2>
+<ul>
+  <li>The notes and warnings.</li>
+  <li><code>policy/selsudo_&lt;name&gt;.te</code>: readable policy, a comment per role and per grant; at the end
+      <code>gen_user</code> lines declaring each SELinux user with the login role and its own role.</li>
+  <li><code>check/selsudo_&lt;name&gt;.json</code>: the roles, groups, users and labels Puppet and check use.</li>
+</ul>
+<p>Commit the role file and its output together. That way the output in the control repository always matches a
+role file that someone has reviewed.</p>
+
+<!-- ===================================================================================== -->
+<h1 id="puppet">9. Deploying with Puppet</h1>
+<h2>Prepare the control repository</h2>
+<ol>
+  <li>Add <code>puppet-selinux</code> 6.x and <code>puppetlabs-stdlib</code> to the Puppetfile.</li>
+  <li>Copy <code>puppet/selsudo</code> to your modules, for example <code>site-modules/selsudo</code>.</li>
+  <li>Put each platform's output in a module's <code>files</code> directory, for example
+      <code>site-modules/profile/files/selsudo/el9/</code> and <code>…/el10/</code>.</li>
+</ol>
+<p>With a Puppet server the output must be in the server's code: <code>selsudo::roles</code> reads the check file
+with <code>file()</code> when the catalog is compiled, and agents fetch the other files over
+<code>puppet:///</code>. A declared role file whose output is missing makes the whole catalog of that server
+fail, not only that role.</p>
+<h2>Declare</h2>
+<p>The easiest way is to declare <code>selsudo::site</code>. It declares <code>selsudo::login</code> and one
+<code>selsudo::roles</code> per line of <code>roles.list</code>, which <code>selsudo lint --roles-list</code> writes
+after its checks across role files. Put the list next to the target directories, as
+<code>site-modules/profile/files/selsudo/roles.list</code>. After that, adding a role file only means publishing
+it; the Puppet code stays the same. If the list is missing, or has a line that isn't
+<code>&lt;name&gt; present|absent</code>, the catalog fails. This is deliberate, so that a broken publish can't
+be mistaken for "no roles".</p>
+<pre>class profile::selsudo {
+  class { 'selsudo::site':
+    files => "profile/selsudo/el${facts['os']['release']['major']}",
+  }
+}</pre>
+<p>Or declare each role file yourself:</p>
+<pre>class profile::selsudo {
+  $files = "profile/selsudo/el${facts['os']['release']['major']}"
+
+  class { 'selsudo::login':
+    files => $files,                 # once per server
+  }
+  selsudo::roles { 'myapp':          # once per role file; the title is its name
+    files => $files,
+  }
+  # The module does not reload systemd after relabeling a unit file (chapter 16).
+  exec { 'selsudo-myapp-daemon-reload':
+    command     => '/usr/bin/systemctl daemon-reload',
+    refreshonly => true,
+    subscribe   => Selsudo::Roles['myapp'],
+  }
+}</pre>
+<p>The <code>exec</code> is part of your profile, not of the selsudo module, and only needed for role files with
+<code>services</code>. Add it at the same time as the role file. If you add it later it won't fire on servers
+that already have the role, so run <code>systemctl daemon-reload</code> there once by hand.</p>
+<h2>Parameters</h2>
+<table>
+  <tr><th style="width:30%">selsudo::site</th><th style="width:14%">Default</th><th>Meaning</th></tr>
+  <tr><td><code>files</code></td><td>required</td><td>As for <code>selsudo::login</code> below.</td></tr>
+  <tr><td><code>roles_list</code></td><td><code>files</code> without its last part, plus <code>/roles.list</code></td><td>Where
+      <code>roles.list</code> is, as <code>&lt;module&gt;/&lt;path&gt;</code> below a module's files directory.</td></tr>
+  <tr><td><code>ensure</code></td><td><code>present</code></td><td><code>absent</code> sets the login class absent. The
+      role files follow their own lines in <code>roles.list</code>, so mark them all <code>absent</code> first.</td></tr>
+  <tr><td><code>manage_sudoers</code></td><td><code>true</code></td><td>Passed to every <code>selsudo::roles</code>.</td></tr>
+</table>
+<table>
+  <tr><th style="width:30%">selsudo::login</th><th style="width:14%">Default</th><th>Meaning</th></tr>
+  <tr><td><code>files</code></td><td>required</td><td><code>&lt;module&gt;/&lt;path&gt;</code> below a module's files
+      directory where this platform's output is.</td></tr>
+  <tr><td><code>ensure</code></td><td><code>present</code></td><td><code>absent</code> removes the login module, the guards,
+      the include and <code>/etc/selsudo</code>; only once every role file is absent.</td></tr>
+</table>
+<table>
+  <tr><th style="width:30%">selsudo::roles</th><th style="width:14%">Default</th><th>Meaning</th></tr>
+  <tr><td><code>files</code></td><td>required</td><td>As above.</td></tr>
+  <tr><td><code>ensure</code></td><td><code>present</code></td><td><code>absent</code> removes the role file's sudoers rules,
+      mappings, contexts files, module and labels, in that order.</td></tr>
+  <tr><td><code>manage_sudoers</code></td><td><code>true</code></td><td><code>false</code> if your own sudo module writes the
+      rules.</td></tr>
+</table>
+<h2>Purging</h2>
+<ul>
+  <li><code>resources { 'selinux_login': purge =&gt; true }</code> is safe: selsudo's mappings are declared and stay.</li>
+  <li><code>/etc/selsudo/sudoers.d</code> is purged by <code>selsudo::login</code> before any mapping is removed, so the
+      rule of a removed role or renamed group goes before its mapping.</li>
+  <li>A sudo module that purges <code>/etc/sudoers.d</code> (for example <code>saz-sudo</code> by default) removes
+      <code>/etc/sudoers.d/selsudo</code>. That fails closed (members lose sudo). Use
+      <code>manage_sudoers =&gt; false</code> and write the rules through that module, ordered after each mapping when
+      present and before <code>Class['selinux::config']</code> when absent.</li>
+  <li>Never purge <code>selmodule</code>: it would remove every undeclared policy module, the base policy's
+      included.</li>
+</ul>
+<h2>The first rollout</h2>
+<ol>
+  <li>Deploy to one test server and run <code>check</code>.</li>
+  <li>Members log out and in once: sessions opened before the mapping stay unconfined until they end.</li>
+  <li>As a member: <code>id -Z</code>, <code>sudo id -Z</code>, something the role needs, something it must not do.</li>
+  <li>Watch the audit log for denials during the first days, and extend the role file where the job needs it.</li>
+</ol>
+
+<!-- ===================================================================================== -->
+<h1 id="manual">10. Deploying without Puppet</h1>
+<p>On a single server, or for a test, you can run the same steps by hand. Do this as root in the platform's
+output directory:</p>
+<pre># semodule -i policy/selsudo_login.pp policy/selsudo_login_guard.cil policy/selsudo_role_guard.cil \
+      policy/selsudo_deny_guard.cil policy/selsudo_myapp.pp
+# restorecon /etc/sudo.conf
+# restorecon -R -i &lt;each path in "relabel" of check/selsudo_myapp.json&gt;
+# systemctl daemon-reload
+# install -m 0644 contexts/users/* /etc/selinux/targeted/contexts/users/
+# semanage import -f semanage/selsudo_myapp.logins
+# visudo -cf sudoers/selsudo_myapp &amp;&amp; install -m 0440 sudoers/selsudo_myapp /etc/sudoers.d/selsudo_myapp
+# install -d /etc/selsudo &amp;&amp; install -m 0644 check/selsudo_myapp.json /etc/selsudo/</pre>
+<p><code>semodule -i</code> with all five files is one transaction. <code>restorecon -i</code> skips paths that do
+not exist yet. <code>semanage import</code> adds and fails on existing mappings: use <code>semanage login -m</code>
+for changes. Remove in the reverse order: the sudoers file first, then <code>semanage login -d</code>, then
+<code>semodule -r</code>.</p>
+
+<!-- ===================================================================================== -->
+<h1 id="server">11. What is on a server, and how to check it</h1>
+<p>This chapter goes through everything selsudo puts on a target server and how to look at it. The output comes
+from the test installation (Rocky 9, Puppet, the role file from chapter 7).</p>
+<h2>SELinux modules</h2>
+<pre># semodule -lfull | grep selsudo
+400 selsudo_deny_guard  cil
+400 selsudo_login       pp
+400 selsudo_login_guard cil
+400 selsudo_myapp       pp
+400 selsudo_role_guard  cil</pre>
+<p>400 is the priority of locally installed modules (the base policy's are at 100 and 200). <code>pp</code>
+modules were compiled from <code>.te</code> sources; <code>cil</code> modules are the guards. The installed copies
+live in <code>/var/lib/selinux/targeted/active/modules/400/&lt;module&gt;/</code>; do not edit them. The guard sources
+Puppet installs from are in <code>/usr/share/selinux/selsudo/</code>.</p>
+<h2>SELinux users and mappings</h2>
+<pre># semanage user -l
+SELinux User    Prefix     MCS Level  MCS Range                      SELinux Roles
+appadmin_u      user       s0         s0-s0:c0.c1023                 selsudo_login_r appadmin_r
+applog_u        user       s0         s0-s0:c0.c1023                 selsudo_login_r applog_r
+ops_u           user       s0         s0-s0:c0.c1023                 selsudo_login_r ops_r
+…
+# semanage login -l -C
+Login Name           SELinux User         MLS/MCS Range        Service
+%myapp-admins        appadmin_u           s0-s0:c0.c1023       *
+%myapp-logreaders    applog_u             s0-s0:c0.c1023       *
+%ops-admins          ops_u                s0-s0:c0.c1023       *</pre>
+<p>Each selsudo SELinux user holds exactly two roles. The users are declared in the role module
+(<code>gen_user</code>), so they appear and disappear with it; the mappings (<code>-C</code> shows local
+customizations only) are made by Puppet with <code>selinux::login</code>.</p>
+<h2>Login contexts</h2>
+<pre># cat /etc/selinux/targeted/contexts/users/appadmin_u
+system_r:local_login_t:s0       selsudo_login_r:selsudo_login_t:s0
+system_r:remote_login_t:s0      selsudo_login_r:selsudo_login_t:s0
+system_r:sshd_t:s0              selsudo_login_r:selsudo_login_t:s0
+system_r:sshd_session_t:s0      selsudo_login_r:selsudo_login_t:s0
+system_r:cockpit_session_t:s0   selsudo_login_r:selsudo_login_t:s0
+system_r:crond_t:s0             selsudo_login_r:selsudo_login_t:s0
+system_r:init_t:s0              selsudo_login_r:selsudo_login_t:s0</pre>
+<p>One file per role, the same content for all. Each line means that a session started from the domain on the
+left runs with the role and domain on the right. <code>sshd_session_t</code> is the domain Rocky 10 starts SSH
+sessions in.</p>
+<h2>sudoers</h2>
+<pre># cat /etc/sudoers.d/selsudo
+# Managed by Puppet (selsudo::login). The rules of each role file: /etc/selsudo/sudoers.d
+#includedir /etc/selsudo/sudoers.d
+# ls -l /etc/selsudo/sudoers.d
+-r--r-----. 1 root root 141 selsudo_myapp_appadmin_myapp_admins
+-r--r-----. 1 root root 247 selsudo_myapp_applog_myapp_logreaders
+-r--r-----. 1 root root 122 selsudo_myapp_ops_ops_admins
+# cat /etc/selsudo/sudoers.d/selsudo_myapp_appadmin_myapp_admins
+# Managed by Puppet (selsudo::roles[myapp]): role appadmin, group myapp-admins.
+%myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL
+# cat /etc/selsudo/sudoers.d/selsudo_myapp_applog_myapp_logreaders
+# Managed by Puppet (selsudo::roles[myapp]): role applog, group myapp-logreaders.
+Cmnd_Alias SELSUDO_MYAPP_APPLOG = /usr/bin/less, /usr/bin/tail -n 200 /var/log/myapp/*
+%myapp-logreaders ALL=(root) ROLE=applog_r TYPE=applog_t SELSUDO_MYAPP_APPLOG</pre>
+<p>The file sizes are those of the 0.8.0 file contents for the role file of chapter 7: <code>applog</code> has a
+<code>commands</code> list, so its file has a <code>Cmnd_Alias</code> line. The file names have no dot, because sudo
+skips files with a dot in an included directory. The rules are
+written as they are: members give their own password, unless you add a <code>Defaults</code> line of your own.</p>
+<h2>Labels</h2>
+<pre># ls -dZ /etc/myapp /var/log/myapp /etc/myapp-secret /etc/shadow /etc/sudo.conf /etc/systemd/system/myapp.service
+       unconfined_u:object_r:selsudo_etc_myapp_t:s0 /etc/myapp
+unconfined_u:object_r:selsudo_etc_myapp_secret_t:s0 /etc/myapp-secret
+                      system_u:object_r:shadow_t:s0 /etc/shadow
+           system_u:object_r:selsudo_sudo_conf_t:s0 /etc/sudo.conf
+      unconfined_u:object_r:selsudo_myapp_unit_t:s0 /etc/systemd/system/myapp.service
+   unconfined_u:object_r:selsudo_var_log_myapp_t:s0 /var/log/myapp
+# matchpathcon /etc/myapp
+/etc/myapp      system_u:object_r:selsudo_etc_myapp_t:s0</pre>
+<p><code>ls -Z</code> shows the label on disk; <code>matchpathcon</code> shows what the rules say it should be.
+When they differ, <code>restorecon -R &lt;path&gt;</code> fixes the disk.</p>
+<h2>The check file</h2>
+<p><code>/etc/selsudo/selsudo_myapp.json</code> holds the selsudo version, target, module, source file, the roles
+(name, SELinux role, domain, user, group, <code>full_root</code>), the labels it expects, the paths to relabel and
+the forced exceptions. It is a copy of what <code>generate</code> wrote.</p>
+
+<!-- ===================================================================================== -->
+<h1 id="check">12. check</h1>
+<p>Copy <code>src/selsudo/check.py</code> to the server, for example with a Puppet <code>file</code> resource to
+<code>/usr/local/sbin/selsudo-check</code> (mode 0755; the file starts with <code>#!/usr/bin/python3</code>), and run
+it as root. It changes nothing. Without arguments it reads every check file in <code>/etc/selsudo/</code>. The exit
+code is 1 if any line is an <code>ERROR</code>, so monitoring can run it.</p>
+<pre># selsudo-check            (abridged)
+OK    SELinux is enforcing
+OK    selsudo_login and selsudo_login_guard are installed
+OK    SELinux user appadmin_u holds appadmin_r selsudo_login_r
+OK    group myapp-admins is mapped to appadmin_u
+OK    SELinux user applog_u holds applog_r selsudo_login_r
+OK    group myapp-logreaders is mapped to applog_u
+OK    SELinux user ops_u holds ops_r selsudo_login_r
+OK    group ops-admins is mapped to ops_u
+OK    /etc/myapp: labeled selsudo_etc_myapp_t
+OK    /etc/shadow: labeled shadow_t
+OK    /usr/lib/systemd/system/myapp.service: does not exist yet</pre>
+<p>The role guard and the deny guard get no <code>OK</code> line of their own: <code>check</code> only reports them
+when they are missing.</p>
+<table>
+  <tr><th style="width:42%">Finding</th><th style="width:10%">Level</th><th>What to do</th></tr>
+  <tr><td>No check file given or in <code>/etc/selsudo/</code>, or one that is not usable</td><td>ERROR</td><td>Nothing
+      else is checked. Run Puppet; the check files come from <code>selsudo generate</code></td></tr>
+  <tr><td>SELinux <code>permissive</code> or <code>disabled</code></td><td>ERROR</td><td>Every role is unrestricted root
+      (SELinux is what confines the roles), although the policy looks intact: <code>setenforce 1</code>, or for
+      disabled <code>SELINUX=enforcing</code> and a reboot. Find out who changed it</td></tr>
+  <tr><td>Not enforcing after the next boot: <code>SELINUX=</code> in <code>/etc/selinux/config</code> missing or not
+      <code>enforcing</code>,
+      <code>selinux=0</code>/<code>enforcing=0</code> in a boot entry or <code>GRUB_CMDLINE_LINUX</code></td>
+      <td>ERROR</td><td>Set <code>SELINUX=enforcing</code>; remove the argument with <code>grubby
+      --update-kernel=ALL --remove-args=...</code></td></tr>
+  <tr><td>A selsudo domain in <code>semanage permissive -l</code></td><td>ERROR</td><td>That role (or, for
+      <code>selsudo_login_t</code>, the login) is not confined: <code>semanage permissive -d &lt;domain&gt;</code></td></tr>
+  <tr><td>Login module without its guard</td><td>ERROR</td><td>Install <code>selsudo_login_guard</code> at once: root in the
+      login domain is possible</td></tr>
+  <tr><td>Role guard missing</td><td>ERROR</td><td>The roles can read every root-only <code>etc_t</code> file</td></tr>
+  <tr><td>Deny guard missing, with a full-root role</td><td>ERROR</td><td>The full-root roles reach their deny paths</td></tr>
+  <tr><td>A module, SELinux user, mapping or contexts file missing</td><td>ERROR</td><td>Run Puppet; look for a failed
+      resource</td></tr>
+  <tr><td>A selsudo SELinux user holding an admin role</td><td>ERROR</td><td><code>sudo -r</code> gives unrestricted
+      root; remove the role</td></tr>
+  <tr><td><code>ROLE=</code> in sudoers for something that is not a mapped role group</td><td>ERROR</td><td>Unrestricted root
+      through <code>sudo -r unconfined_r</code>; remove the rule. Every file sudo reads is checked</td></tr>
+  <tr><td>A file context rule that differs from the build</td><td>ERROR</td><td>Another module or local rule decides the
+      path</td></tr>
+  <tr><td>A label on disk that differs</td><td>WARN</td><td><code>restorecon -R &lt;path&gt;</code></td></tr>
+  <tr><td>Built with <code>--force</code></td><td>WARN</td><td>One line per exception, on every run: known and
+      accepted, or a mistake to fix</td></tr>
+  <tr><td><code>/etc/sudo.conf</code> not <code>selsudo_sudo_conf_t</code></td><td>WARN</td><td><code>restorecon
+      /etc/sudo.conf</code></td></tr>
+  <tr><td>A mapping to a selsudo user no role file asks for</td><td>WARN</td><td>A renamed group or removed role:
+      <code>semanage login -d</code></td></tr>
+  <tr><td>A member mapped individually, or in several role groups</td><td>WARN</td><td>One role group per person</td></tr>
+</table>
+<p><code>check</code> looks at the top of each relabeled path, not at every file below it. A wrongly labeled file
+inside a role directory is not reported; the role is denied it until <code>restorecon -R</code> runs.</p>
+
+<!-- ===================================================================================== -->
+<h1 id="operations">13. Day-to-day operations</h1>
+<h2>Adding and removing members</h2>
+<p>Just change the group in your directory; there's nothing to deploy. A new member is confined from their next
+login. A
+removed member keeps the role in sessions that are already open; end them with
+<code>loginctl terminate-user &lt;name&gt;</code>. With SSSD, a change takes effect when the cache does
+(<code>entry_cache_timeout</code>, 90 minutes by default); <code>sss_cache -E</code> on the servers makes it
+immediate. Removal never leaves unrestricted root: the person loses the mapping and the sudo rule together.</p>
+<h2>Changing what a role may do</h2>
+<ol>
+  <li>Edit and review the role file.</li>
+  <li>Generate for every platform; read the notes and warnings; commit the output.</li>
+  <li>Puppet reinstalls the module when the <code>.pp</code> file changes, and relabels changed paths.</li>
+</ol>
+<h2>Removing a role from a role file, or renaming its group</h2>
+<p>You don't have to do anything about the sudoers rules: a file that is no longer declared gets purged before
+any mapping is removed. The old mapping is different. Declare it absent for one run, because the role module
+can't be installed while a mapping still points to an SELinux user the module no longer declares.</p>
+<pre>selinux::login { 'retire %old-group':
+  ensure             =&gt; absent,
+  selinux_login_name =&gt; '%old-group',
+  selinux_user       =&gt; 'oldrole_u',
+}</pre>
+<h2>Removing a role file</h2>
+<p>Set <code>ensure =&gt; absent</code> on its <code>selsudo::roles</code> for at least one run, then delete the
+declaration and the files. Deleting the declaration directly removes its sudoers rules (purge), but leaves the
+module, contexts files and labels behind.</p>
+<h2>New selsudo version or new platform</h2>
+<p>Generate every role file again with the new version, for every platform, and commit the output. A guard that is new in
+that version is installed on the first run, because its module name is new. For a new platform, build its image
+and add its output directory; the profile picks it from the <code>os.release.major</code> fact.</p>
+
+<!-- ===================================================================================== -->
+<h1 id="removal">14. Removing selsudo</h1>
+<ol>
+  <li>Set <code>ensure =&gt; absent</code> on every <code>selsudo::roles</code> and run Puppet.</li>
+  <li>Set <code>ensure =&gt; absent</code> on <code>selsudo::login</code>, in the same run or a later one, and run
+      Puppet.</li>
+  <li>Run Puppet once more: nothing should change. Remove the declarations.</li>
+</ol>
+<div class="warn"><b>Never remove the login class first</b>While a role module is installed the login module cannot
+be removed, but its guard can, which opens the attack the guard prevents. The catalog refuses a role file that is
+present with an absent login class.</div>
+
+<!-- ===================================================================================== -->
+<h1 id="troubleshooting">15. Troubleshooting</h1>
+<pre># ausearch --input-logs -m avc,user_avc,selinux_err -ts recent -i</pre>
+<p><code>--input-logs</code> is needed when the command runs over ssh without a terminal; otherwise
+<code>ausearch</code> reads standard input and finds nothing.</p>
+<table>
+  <tr><th style="width:36%">Symptom</th><th style="width:30%">Cause</th><th>Fix</th></tr>
+  <tr><td><code>Permission denied</code> on a file</td><td>The role lacks the file's type, or the file has the wrong
+      label</td><td>Read the AVC; <code>ls -Z</code>; extend the role file or <code>restorecon -R</code></td></tr>
+  <tr><td><code>Failed to …: Access denied</code> from systemctl</td><td>The role lacks the unit, or systemd has not
+      reloaded after the unit file was relabeled</td><td><code>systemctl daemon-reload</code>; check the role file</td></tr>
+  <tr><td><i>sesh: unable to execute /bin/systemctl</i></td><td>The role has no <code>services</code></td><td>Expected</td></tr>
+  <tr><td><i>… is not a valid context</i></td><td>Member of two role groups, or a role the SELinux user does not
+      hold</td><td>One role group per person</td></tr>
+  <tr><td><i>… is not in the sudoers file</i></td><td>No role group at this login</td><td>Check membership; log out and in</td></tr>
+  <tr><td>Login fails: <i>A valid context could not be obtained</i></td><td>Contexts file missing</td><td>Run Puppet</td></tr>
+  <tr><td>Member logs in as <code>unconfined_u</code></td><td>Group not mapped, old session, or an individual
+      mapping</td><td><code>check</code>; log out and in</td></tr>
+  <tr><td><i>sesh: unable to open /etc/sudo.conf</i></td><td><code>/etc/sudo.conf</code> still <code>etc_t</code></td><td>The next Puppet run
+      restores it; or <code>restorecon /etc/sudo.conf</code></td></tr>
+  <tr><td><code>sudo ls -l</code> shows numbers for LDAP owners</td><td>Allow-list roles may not read
+      <code>/etc/nsswitch.conf</code></td><td>Expected; run <code>ls -l</code> without sudo</td></tr>
+  <tr><td><code>sudo systemctl status</code> shows no log lines</td><td>The role may not read the journal</td><td>Expected;
+      grant the application's own log files</td></tr>
+  <tr><td>A full-root role cannot add accounts</td><td><code>/etc/shadow</code> is in its deny list</td><td>Expected</td></tr>
+  <tr><td>A service loses access after deployment</td><td>A relabeled path it reached through a generic type</td><td>Read the
+      relabel notes; move the path or leave it out of the role</td></tr>
+  <tr><td>The whole Puppet run fails: <i>Could not find any files from …json</i></td><td>A role file declared without
+      its output</td><td>Publish the output first</td></tr>
+  <tr><td>Catalog fails with a duplicate declaration</td><td>A group or path in two role files</td><td>Unique per server</td></tr>
+</table>
+
+<!-- ===================================================================================== -->
+<h1 id="security">16. Security model and known limits</h1>
+<p>selsudo is meant to be clearly safer than plain sudo and still easy to run. It doesn't lock root down
+completely. Even so, none of the known limits gives a member more than plain sudo would.</p>
+<h2>What the design guarantees</h2>
+<ul>
+  <li>A selsudo SELinux user holds only the login role and its own role: <code>sudo -r</code> to any other role is refused.</li>
+  <li>sudo never runs anything in the login domain, so <code>sudo -u &lt;anyone&gt;</code> from there is impossible.</li>
+  <li>Allow-list roles use no user templates and cannot read certificate types or private TLS keys, nor any
+      <code>etc_t</code> file, nor other users' terminals.</li>
+  <li>Full-root roles cannot reach their deny paths, relabel them, switch SELinux off or load a policy.</li>
+  <li>The Puppet module never leaves a <code>ROLE=</code> rule without its mapping, in either direction.</li>
+</ul>
+<h2>Known limits</h2>
+<p>The full list of gaps, with what each one leads to and what to do about it, is section 6 of the repository's
+<code>README.md</code>, "What selsudo does not protect against". One more, not listed there: a wrongly labeled file
+inside a role directory is denied to the role, and neither Puppet nor <code>check</code> notices it
+(<code>restorecon -R</code> fixes it; chapter 12).</p>
+
+<!-- ===================================================================================== -->
+<h1 id="demo">17. The demo environment and its web interface</h1>
+<p>The repository's <code>demo/</code> directory sets up a throwaway environment on local Docker (or on the host
+named by <code>SELSUDO_HOST</code>, see <code>tools/local.env.example</code>): an admin
+server with LDAP, an OpenVox server and the selsudo build, and two target VMs with Rocky Linux 9 and 10. The
+web interface is <code>selsudo web</code> in directory mode. It is not part of what selsudo installs on a target
+server.</p>
+<div class="warn"><b>For demos and trials</b>In directory mode, whoever can use the web interface decides what the
+roles may do on every target, and nothing reviews a change before it is published. In production, run
+<code>selsudo web</code> in git mode instead (below).</div>
+<h2>selsudo web in production: git mode</h2>
+<p><code>selsudo web --git CLONE</code> works in a clone of the repository with the role files, used by nothing else.
+Each save fetches, starts from the branch on the remote (<code>--branch</code>, made from <code>--base</code> the first
+time), writes the file, runs <code>selsudo lint</code> over every role file and, only if that passes, commits and
+pushes to that branch. It pushes nowhere else and never builds or publishes: review, merge and CI do that, with
+<code>--force</code> decided there. Protect the base branch so that a merge needs approval; that review is the
+only check on a proposed role before it reaches the servers.</p>
+<pre>selsudo web --git /var/lib/selsudo-web/control --roles site-modules/profile/selsudo-roles \
+    --branch selsudo-web --base main --login off --bind 0.0.0.0 --cert web.crt --key web.key</pre>
+<p><code>--login off</code> asks nobody to sign in (the page says so); anyone who reaches the port can propose role
+files. It listens on <code>127.0.0.1</code> unless <code>--bind</code> says otherwise. <code>--login basic</code> takes one
+account, <code>--user</code> (default <code>admin</code>), with its password from <code>--password-file</code>; for real
+accounts put a proxy with your own sign-in in front. The port is 8443 unless <code>--port</code> says otherwise.</p>
+<h2>Starting it</h2>
+<p>The demo is made with Docker Compose (<code>demo/compose.yaml</code>, project <code>selsudo-web</code>), run from a
+workstation with <code>demo/compose.sh</code>. It needs the build images and test VM images named in
+<code>demo/README.md</code>.</p>
+<pre>demo/compose.sh build     # both images, from the repository's current files
+demo/compose.sh up        # create or update the containers
+demo/compose.sh status    # containers and published ports
+demo/compose.sh down      # removes the containers, keeps the volumes (LDAP, Puppet CA, VM disks)</pre>
+<p>Settings go in <code>demo/.env</code> (copy <code>demo/.env.example</code>). The ports are published on
+<code>127.0.0.1</code> by default (on the <code>SELSUDO_HOST</code> host when that is set; <code>DEMO_BIND</code> changes
+it), and each port can be changed with the <code>DEMO_PORT_*</code> settings.</p>
+<table>
+  <tr><th style="width:30%">Port (default)</th><th>What</th></tr>
+  <tr><td>2280</td><td>The web interface (HTTPS)</td></tr>
+  <tr><td>2230</td><td>SSH to the admin server, as <code>demoadmin</code></td></tr>
+  <tr><td>2231, 2232</td><td>SSH to the targets, Rocky Linux 9 and 10</td></tr>
+</table>
+<p>The passwords are generated at the first start and kept on the admin server's volume:
+<code>demo passwords</code> there. Everything in the web interface can also be done over SSH: the page works on the
+same files in <code>/demo/roles</code> and runs the same commands.</p>
+<h2>The web interface</h2>
+<p><code>https://127.0.0.1:2280</code> by default (<code>DEMO_BIND</code>, <code>DEMO_PORT_WEB</code>), with a
+self-signed certificate. It asks for the account <code>demoadmin</code>
+and its generated password (<code>demo passwords</code> on the admin server).</p>
+<table>
+  <tr><th style="width:30%">In the page</th><th style="width:30%">Same as over SSH</th><th>What it does</th></tr>
+  <tr><td>New</td><td>a new file in <code>/demo/roles</code></td><td>A role with one directory under
+      <code>/etc</code></td></tr>
+  <tr><td>New full root</td><td>the same</td><td>A <code>full_root</code> role that denies
+      <code>/etc/shadow</code></td></tr>
+  <tr><td>Save</td><td>editing the file</td><td>Saves only</td></tr>
+  <tr><td>Save and test build</td><td><code>selsudo-publish --test</code></td><td>Builds and checks every role file,
+      publishes nothing</td></tr>
+  <tr><td>Save and publish</td><td><code>selsudo-publish</code></td><td>The targets fetch the result at their next
+      Puppet run</td></tr>
+  <tr><td>Force (box)</td><td><code>--force</code></td><td>Safety refusals become warnings, for every role file of
+      that one build</td></tr>
+  <tr><td>Check servers</td><td><code>demo check</code></td><td>Reads only: <code>check</code> on each target as it is
+      now</td></tr>
+</table>
+<p>At the bottom of the page there's a short guide to writing role files, with examples and the kinds of paths
+that work.</p>
+<h2>Publishing rules</h2>
+<ul>
+  <li>Every published role file is declared on the targets: <code>selsudo-publish</code> writes
+      <code>roles.list</code>, and the demo's <code>site.pp</code> declares <code>selsudo::site</code>, which declares one
+      <code>selsudo::roles</code> per line (as in production).</li>
+  <li>All role files are built together. One that fails stops the publish, and what was published before stays.</li>
+  <li>A role file name, role name, group or path may be in one role file only. <code>selsudo-publish</code> checks
+      it with <code>selsudo lint</code>, which you can run the same way in production, for example in the CI of
+      your control repository: <code>selsudo lint roles/*.yaml</code>. With <code>--resolve-groups</code> it also warns
+      about a group the host's name service does not know (missing from LDAP), on a host that sees the servers'
+      directory.</li>
+  <li>Publish all or nothing: replace the published output only when every role file has built for every target
+      and passed <code>selsudo lint</code>; otherwise what was published last stays. In a control repository, commit
+      all of it in one go (README section 4 has a sketch for a CI job). The demo's <code>selsudo-publish</code>
+      works that way.</li>
+  <li>A group that is not in LDAP gives a warning: nobody gets its role, and the targets' Puppet run reports an
+      error. Create it with <code>demo group add GROUP</code>, add members with
+      <code>demo member add USER GROUP</code>.</li>
+  <li>While a role file needs <code>--force</code>, every later build needs it too. A saved but unpublished file is
+      published when the admin server restarts.</li>
+</ul>
+<h2>Removing a role file</h2>
+<ol>
+  <li>Add the role file's <code>name</code> to <code>/demo/roles/absent.txt</code> and publish.</li>
+  <li>When every target has run, delete the role file and its line in <code>absent.txt</code>, and publish
+      again.</li>
+</ol>
+<p>This is done over SSH. Deleting the file straight away leaves its module and labels on the targets.</p>
+<h2>Without sign-in</h2>
+<p><code>SELSUDO_WEB_LOGIN=off</code> in <code>demo/.env</code> (then <code>demo/compose.sh up</code>) leaves the
+sign-in out. Everyone who reaches the port can then publish roles, with <code>--force</code> too, and
+with them be root on the targets. Use it only on a network where that is acceptable. The page is then served only
+when addressed by IP address, <code>localhost</code> or <code>puppet.selsudo.test</code>.
+<code>SELSUDO_WEB=off</code> turns the web interface off.</p>
+
+<!-- ===================================================================================== -->
+<h1 id="appendix-names">Appendix A. Names</h1>
+<table>
+  <tr><th style="width:38%">Name</th><th style="width:22%">Kind</th><th>Where it comes from</th></tr>
+  <tr><td><code>selsudo_login</code></td><td>SELinux module (pp)</td><td><code>selsudo::login</code></td></tr>
+  <tr><td><code>selsudo_login_guard</code>, <code>selsudo_role_guard</code>, <code>selsudo_deny_guard</code></td><td>SELinux
+      modules (CIL)</td><td><code>selsudo::login</code></td></tr>
+  <tr><td><code>selsudo_&lt;name&gt;</code></td><td>SELinux module (pp)</td><td><code>selsudo::roles { '&lt;name&gt;': }</code></td></tr>
+  <tr><td><code>selsudo_login_r</code>, <code>selsudo_login_t</code></td><td>SELinux role and domain</td><td><code>selsudo_login</code></td></tr>
+  <tr><td><code>selsudo_role_domain</code>, <code>selsudo_deny_domain</code>, <code>selsudo_denied_type</code></td><td>SELinux
+      attributes</td><td>Declared in <code>selsudo_login</code>, set in role modules</td></tr>
+  <tr><td><code>selsudo_sudo_conf_t</code></td><td>File type</td><td><code>selsudo_login</code>, for <code>/etc/sudo.conf</code></td></tr>
+  <tr><td><code>&lt;role&gt;_r</code>, <code>&lt;role&gt;_t</code>, <code>&lt;role&gt;_u</code></td><td>SELinux role, domain,
+      user</td><td>Role module</td></tr>
+  <tr><td><code>selsudo_&lt;path&gt;_t</code>, <code>selsudo_&lt;unit&gt;_unit_t</code></td><td>File types</td><td>Role module</td></tr>
+</table>
+<table>
+  <tr><th style="width:55%">File on a server</th><th>Content</th></tr>
+  <tr><td><code>/etc/selinux/targeted/contexts/users/&lt;role&gt;_u</code></td><td>Login contexts</td></tr>
+  <tr><td><code>/etc/sudoers.d/selsudo</code></td><td><code>#includedir /etc/selsudo/sudoers.d</code></td></tr>
+  <tr><td><code>/etc/selsudo/sudoers.d/selsudo_&lt;name&gt;_&lt;role&gt;_&lt;group&gt;</code></td><td>One sudoers rule</td></tr>
+  <tr><td><code>/etc/selsudo/selsudo_&lt;name&gt;.json</code></td><td>Check file</td></tr>
+  <tr><td><code>/usr/share/selinux/selsudo/*.cil</code></td><td>Guard sources</td></tr>
+  <tr><td><code>/opt/puppetlabs/puppet/cache/puppet-selinux/modules/*.pp</code></td><td>puppet-selinux's copies of the
+      <code>.pp</code> modules</td></tr>
+</table>
+
+<h1 id="appendix-tests">Appendix B. Running the tests</h1>
+<p>CI runs the unit and policy tests on every change. The live tests each start a clean Rocky Linux VM with
+SELinux enforcing and are run by hand before a release, for <code>el9</code> and <code>el10</code>. They need the build
+images and the test VM container from <code>tools/lab.sh</code> (see <code>testvm/README.md</code>). Run them from the
+repository root.</p>
+<table>
+  <tr><th style="width:42%">Test and command</th><th>Covers</th></tr>
+  <tr><td>Unit and policy:<br><code>tools/remote.sh el9 "pytest -q"</code></td><td>Role file rules, refusals,
+      <code>--force</code>, full-root roles, generated text, check's evaluation, <code>selsudo lint</code> and
+      <code>selsudo web</code>; modules compile and link against the platform's policy. Passes when pytest ends with
+      <code>N passed</code> and no failures</td></tr>
+  <tr><td>Live, roles:<br><code>tools/live-test.sh el9 examples/myapp.yaml tests/live/myapp.sh</code></td><td>Login,
+      allowed and denied work, TLS key and another application's <code>/etc</code> file denied, terminals,
+      <code>sudo -r</code>, the guard attack, group changes, check</td></tr>
+  <tr><td>Live, <code>--force</code>:<br><code>FORCE=1 tools/live-test.sh el9 tests/live/forced.yaml
+      tests/live/forced.sh</code></td><td><code>shadow_t</code> and <code>etc_t</code> granted; the guard still holds where it
+      should; check warnings</td></tr>
+  <tr><td>Live, full root:<br><code>tools/live-test.sh el9 tests/live/fullroot.yaml tests/live/fullroot.sh</code></td>
+      <td>Root work allowed; deny paths, chcon, useradd, setenforce and semodule denied; a denied type
+      (<code>user_tmp_t</code>) also for a file made and remade after the install</td></tr>
+  <tr><td>Live, SSSD and LDAP:<br><code>tools/live-test.sh el9 examples/myapp.yaml tests/live/sssd.sh</code></td>
+      <td>Groups only in LDAP (a throwaway LDAP server is started), membership changes, LDAP or SSSD down</td></tr>
+  <tr><td>Live, Puppet:<br><code>tools/live-test.sh el9 examples/myapp.yaml tests/live/puppet.sh</code>, and with
+      <code>PUPPETSERVER=1</code> against an OpenVox server</td><td>Order, second run, a wrong label on
+      <code>/etc/sudo.conf</code>, purge, removal; <code>selsudo::site</code> from <code>roles.list</code> (missing list,
+      malformed line, present, absent)</td></tr>
+</table>
+<p>A live test passes when its last line is <code>RESULT: N passed, 0 failed</code>; any failed check makes it exit
+non-zero. Replace <code>el9</code> with <code>el10</code> for the other platform.</p>
+
+<h1 id="appendix-checklist">Appendix C. Rollout checklist</h1>
+<table>
+  <tr><th style="width:6%">✓</th><th>Step</th></tr>
+  <tr><td>☐</td><td>SELinux enforcing; one account per person</td></tr>
+  <tr><td>☐</td><td>One group per role; members in at most one role group</td></tr>
+  <tr><td>☐</td><td>Role file written, reviewed and committed</td></tr>
+  <tr><td>☐</td><td>Build images per platform; output generated; notes and warnings read</td></tr>
+  <tr><td>☐</td><td><code>puppet-selinux</code>, <code>stdlib</code> and <code>selsudo</code> in the control repository</td></tr>
+  <tr><td>☐</td><td>Role files with services: the <code>daemon-reload</code> exec declared with them</td></tr>
+  <tr><td>☐</td><td>Sudo module purging <code>/etc/sudoers.d</code>? <code>manage_sudoers =&gt; false</code></td></tr>
+  <tr><td>☐</td><td>Test server: <code>check</code> clean, role tried by a member</td></tr>
+  <tr><td>☐</td><td>Members told to log out and in once</td></tr>
+  <tr><td>☐</td><td><code>check</code> in monitoring; audit log watched the first days</td></tr>
+</table>
+
+</body>
+</html>

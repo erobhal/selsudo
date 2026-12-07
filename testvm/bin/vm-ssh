@@ -1,0 +1,10 @@
+#!/bin/bash
+# Runs a command in a running VM as tester (passwordless sudo), with stdin passed through. Without a command,
+# a login shell. The command is one string, interpreted by the VM's shell, as with ssh.
+# Usage: vm-ssh el9|el10 [command]
+set -euo pipefail
+name=${1:?give el9 or el10}
+shift
+v=${name#el}
+case "$v" in 9|10) ;; *) echo "unknown target: $name (el9|el10)" >&2; exit 2 ;; esac
+exec ssh -q -i /keys/id_ed25519 -p $((2200 + v)) -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null     -o BatchMode=yes tester@127.0.0.1 "$@"

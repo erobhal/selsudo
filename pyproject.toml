@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=53"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "selsudo"
+version = "0.8.0"
+description = "Simple SELinux admin roles for sudo, mapped per group: YAML in, policy and plain files out"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{name = "erobhal"}]
+keywords = ["selinux", "sudo", "rbac", "puppet", "security"]
+dependencies = ["PyYAML"]
+# A table, not the string form: el9's setuptools predates PEP 639.
+license = {text = "MIT"}
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Topic :: System :: Systems Administration",
+]
+
+[project.urls]
+Homepage = "https://github.com/erobhal/selsudo"
+Issues = "https://github.com/erobhal/selsudo/issues"
+
+[project.scripts]
+selsudo = "selsudo.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["policy: needs selinux-policy-devel, libselinux and setools (run in a build container)"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 110

@@ -1,0 +1,2 @@
+# Everything that runs or compiles in the Linux containers must have LF line endings.
+* text=auto eol=lf

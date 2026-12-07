@@ -1,0 +1,74 @@
+# The demo environment with Docker Compose, with the web interface. Run it with demo/compose.sh (build, up,
+# status, logs, down), on local Docker or on SELSUDO_HOST.
+#
+# Needs the images from tools/lab.sh build and the base images of tools/lab.sh fetch, then
+# demo/compose.sh build for the two images below. Settings: demo/.env (see demo/.env.example); every one
+# has the default shown here.
+name: selsudo-web
+
+services:
+  admin:
+    image: selsudo-web-admin:latest
+    hostname: puppet.selsudo.test
+    restart: unless-stopped
+    mem_limit: "${DEMO_ADMIN_MEMORY:-3g}"
+    networks:
+      lab: {ipv4_address: "${DEMO_ADMIN_IP:-10.213.11.2}"}
+    ports:
+      - "${DEMO_BIND:-127.0.0.1}:${DEMO_PORT_SSH:-2230}:22"
+      - "${DEMO_BIND:-127.0.0.1}:${DEMO_PORT_WEB:-2280}:8443"
+    extra_hosts:
+      - "puppet.selsudo.test:127.0.0.1"
+      - "ldap.selsudo.test:127.0.0.1"
+      - "demo-el9.selsudo.test:${DEMO_VMS_IP:-10.213.11.3}"
+      - "demo-el10.selsudo.test:${DEMO_VMS_IP:-10.213.11.3}"
+    environment:
+      VMS_IP: "${DEMO_VMS_IP:-10.213.11.3}"
+      SELSUDO_WEB: "${SELSUDO_WEB:-on}"  # off: no web interface, SSH only
+      # off: the web interface asks for no sign-in, so everyone who reaches its port decides the roles
+      SELSUDO_WEB_LOGIN: "${SELSUDO_WEB_LOGIN:-on}"
+      EXTRA_AUTHORIZED_KEY: "${EXTRA_AUTHORIZED_KEY:-}"
+    volumes:
+      - state:/demo
+      - keys:/keys
+      - ldap:/var/lib/ldap
+      - puppet:/etc/puppetlabs
+
+  vms:
+    image: selsudo-web-vms:latest
+    hostname: selsudo-web-vms
+    restart: unless-stopped
+    mem_limit: "${DEMO_VMS_MEMORY:-7g}"
+    cpus: "${DEMO_VMS_CPUS:-4}"
+    stop_grace_period: 100s
+    devices:
+      - /dev/kvm
+    networks:
+      lab: {ipv4_address: "${DEMO_VMS_IP:-10.213.11.3}"}
+    ports:
+      - "${DEMO_BIND:-127.0.0.1}:${DEMO_PORT_EL9:-2231}:2221"
+      - "${DEMO_BIND:-127.0.0.1}:${DEMO_PORT_EL10:-2232}:2222"
+    environment:
+      ADMIN_IP: "${DEMO_ADMIN_IP:-10.213.11.2}"
+      VM_MEMORY: "${DEMO_VM_MEMORY:-2560}"  # MB per VM; two VMs run in DEMO_VMS_MEMORY
+    volumes:
+      - vms:/vms
+      - keys:/keys:ro
+      - state:/demo:ro
+      - images:/images:ro
+
+networks:
+  lab:
+    ipam:
+      config:
+        - subnet: "${DEMO_SUBNET:-10.213.11.0/24}"
+
+volumes:
+  state:
+  keys:
+  ldap:
+  puppet:
+  vms:
+  images:
+    external: true
+    name: "${SELSUDO_VM_IMAGES:-selsudo-vm-images}"

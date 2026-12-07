@@ -1,0 +1,25 @@
+#!/bin/bash
+# Downloads Rocky's cloud image and checks it against Rocky's CHECKSUM file.
+# Usage: fetch-image el9|el10
+set -euo pipefail
+name=${1:?give el9 or el10}
+v=${name#el}
+case "$v" in 9|10) ;; *) echo "unknown target: $name (el9|el10)" >&2; exit 2 ;; esac
+
+base=https://dl.rockylinux.org/pub/rocky/$v/images/x86_64
+file=Rocky-$v-GenericCloud-Base.latest.x86_64.qcow2
+cd /images
+
+curl -fsSL -o "CHECKSUM.$name" "$base/CHECKSUM"
+want=$(grep -F "($file)" "CHECKSUM.$name" | awk '{print $NF}')
+[ -n "$want" ] || { echo "no checksum for $file" >&2; exit 1; }
+
+curl -fL --retry 3 -o "$name.qcow2.part" "$base/$file"
+got=$(sha256sum "$name.qcow2.part" | awk '{print $1}')
+if [ "$got" != "$want" ]; then
+    rm -f "$name.qcow2.part"
+    echo "checksum mismatch for $file" >&2
+    exit 1
+fi
+mv "$name.qcow2.part" "$name.qcow2"
+echo "$name: $file sha256 $got OK"

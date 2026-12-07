@@ -1,0 +1,53 @@
+#!/bin/bash
+# Starts a clean VM on top of the base image. Changes go to an overlay layer that
+# vm-stop discards, so every start gives an untouched machine.
+# Usage: vm-start el9|el10   (then vm-ssh el9|el10 [command])
+set -euo pipefail
+name=${1:?give el9 or el10}
+v=${name#el}
+port=$((2200 + v))
+run=/var/lib/vm/$name
+img=/images/$name.qcow2
+ssh_opts=(-q -i /keys/id_ed25519 -p "$port" -o StrictHostKeyChecking=no
+          -o UserKnownHostsFile=/dev/null -o ConnectTimeout=3 -o BatchMode=yes)
+
+[ -f "$img" ] || { echo "missing $img, run fetch-image $name" >&2; exit 1; }
+# Always a clean machine: a VM left running by an aborted test is stopped and discarded first.
+if [ -f "$run/pid" ] && kill -0 "$(cat "$run/pid")" 2>/dev/null; then
+    vm-stop "$name"
+fi
+
+rm -rf "$run"; mkdir -p "$run"
+qemu-img create -q -f qcow2 -F qcow2 -b "$img" "$run/disk.qcow2" 20G
+
+cat > "$run/user-data" <<EOF
+#cloud-config
+users:
+  - name: tester
+    groups: wheel
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - $(cat /keys/id_ed25519.pub)
+ssh_pwauth: false
+EOF
+printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$name" "$(date +%s)" "$name" > "$run/meta-data"
+genisoimage -quiet -output "$run/seed.iso" -volid cidata -joliet -rock \
+    "$run/user-data" "$run/meta-data"
+
+qemu-system-x86_64 -name "$name" -enable-kvm -cpu host -smp 2 -m 3072 \
+    -drive file="$run/disk.qcow2",if=virtio \
+    -drive file="$run/seed.iso",media=cdrom,readonly=on \
+    -netdev user,id=n0,hostfwd=tcp::"$port"-:22 -device virtio-net-pci,netdev=n0 \
+    -display none -serial file:"$run/console.log" \
+    -daemonize -pidfile "$run/pid"
+
+for _ in $(seq 120); do
+    if ssh "${ssh_opts[@]}" tester@127.0.0.1 true 2>/dev/null; then
+        echo "$name is up: vm-ssh $name"
+        exit 0
+    fi
+    sleep 2
+done
+echo "$name did not answer on SSH within 4 minutes" >&2
+tail -20 "$run/console.log" >&2
+exit 1

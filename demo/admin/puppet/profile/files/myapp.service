@@ -1,0 +1,8 @@
+[Unit]
+Description=myapp demo service (writes a line to its log every 30 seconds)
+
+[Service]
+ExecStart=/usr/bin/bash -c 'while true; do echo "$$(date -Is) myapp is running" >> /var/log/myapp/app.log; sleep 30; done'
+
+[Install]
+WantedBy=multi-user.target

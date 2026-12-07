@@ -1,0 +1,54 @@
+#!/bin/bash
+# Smoke test of the demo, run on the admin server: logs in to both targets over SSH as the LDAP accounts,
+# with their generated passwords, and checks what each can and cannot do. It restarts myapp, appends a
+# line to app.conf and adds and removes frank in a group; membership ends as it started.
+set -uo pipefail
+pass=0; fail=0
+pw() { awk -v u="$1" '$1 == u {print $2}' /demo/passwords.txt; }
+login() {  # login account command: the account's password also answers sudo -S
+    pw "$1" | SSHPASS=$(pw "$1") sshpass -e ssh -q -p "$port" -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile=/tmp/demo-test-known -o PreferredAuthentications=password \
+        -o PubkeyAuthentication=no "$1@$host" "$2" 2>&1
+}
+equals() {
+    if [ "$2" = "$3" ]; then echo "PASS  $1 ($3)"; pass=$((pass + 1))
+    else echo "FAIL  $1: expected '$2', got '$3'"; fail=$((fail + 1)); fi
+}
+check() {  # check ok|deny description account command
+    local got=deny out
+    out=$(login "$3" "$4") && got=ok
+    if [ "$got" = "$1" ]; then echo "PASS  $2 ($got)"; pass=$((pass + 1))
+    else echo "FAIL  $2: expected $1, got $got: $out" | head -5; fail=$((fail + 1)); fi
+}
+ctx() { login "$1" "${2:-id -Z}" | tail -1 | cut -d: -f1-3; }
+S="sudo -S -p ''"
+
+[ "$(id -un)" = demoadmin ] || { echo "run as demoadmin" >&2; exit 1; }
+for t in el9:2221 el10:2222; do
+    host=demo-${t%:*}.selsudo.test port=${t#*:}
+    echo "=== $host"
+    equals "dave logs in confined" "appadmin_u:selsudo_login_r:selsudo_login_t" "$(ctx dave)"
+    equals "dave: sudo switches to the role" "appadmin_u:appadmin_r:appadmin_t" "$(ctx dave "$S id -Z")"
+    check ok   "dave: edit /etc/myapp/app.conf" dave "$S sh -c 'echo \"# edited by dave\" >> /etc/myapp/app.conf'"
+    check ok   "dave: stop myapp"               dave "$S systemctl stop myapp.service"
+    check ok   "dave: start myapp"              dave "$S systemctl start myapp.service"
+    check ok   "dave: read the myapp log"       dave "$S tail -n 1 /var/log/myapp/app.log"
+    check deny "dave: read /etc/shadow as root" dave "$S cat /etc/shadow"
+    check deny "dave: sudo -r unconfined_r"     dave "$S -r unconfined_r -t unconfined_t id"
+    equals "erin logs in confined" "applog_u:selsudo_login_r:selsudo_login_t" "$(ctx erin)"
+    check ok   "erin: read the myapp log"       erin "$S tail -n 1 /var/log/myapp/app.log"
+    check deny "erin: edit app.conf"            erin "$S sh -c 'echo x >> /etc/myapp/app.conf'"
+    check deny "erin: stop myapp"               erin "$S systemctl stop myapp.service"
+    equals "frank (no role) is an ordinary user" "unconfined_u:unconfined_r:unconfined_t" "$(ctx frank)"
+    check deny "frank: no sudo"                 frank "$S id"
+done
+
+echo "=== group change in LDAP"
+demo member add frank myapp-logreaders >/dev/null
+host=demo-el9.selsudo.test port=2221
+equals "frank added to myapp-logreaders" "applog_u:selsudo_login_r:selsudo_login_t" "$(ctx frank)"
+demo member remove frank myapp-logreaders >/dev/null
+equals "frank removed again" "unconfined_u:unconfined_r:unconfined_t" "$(ctx frank)"
+
+echo "RESULT: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

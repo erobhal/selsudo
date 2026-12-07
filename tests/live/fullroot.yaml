@@ -1,0 +1,13 @@
+# Role file for tests/live/fullroot.sh: full root apart from a deny list.
+name: ops
+roles:
+  ops:
+    group: ops-admins
+    description: Full root apart from the password hashes and the ops secrets
+    full_root: true
+    deny:
+      - /etc/shadow
+      - /etc/opssecret(/.*)?
+    # A type, not a path: also files created after the install (Kerberos caches in /tmp, for example).
+    deny_types:
+      - user_tmp_t

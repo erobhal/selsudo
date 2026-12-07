@@ -1,0 +1,146 @@
+"""Generation and compilation against the real target policy. Run in a build container:
+    tools/remote.sh el9 "pytest -q -m policy"
+"""
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from selsudo.cli import main
+
+pytestmark = pytest.mark.policy
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "myapp.yaml"
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    out = tmp_path_factory.mktemp("out")
+    assert main(["generate", str(EXAMPLE), "-o", str(out)]) == 0
+    (target,) = list(out.iterdir())
+    return target
+
+
+def test_modules_compile(built):
+    assert (built / "policy" / "selsudo_login.pp").exists()
+    assert (built / "policy" / "selsudo_myapp.pp").exists()
+
+
+def test_modules_link_with_the_target_policy(built):
+    """Installs into the container's own policy store without loading it (-n): catches neverallow and
+    missing types, and that the guard and both modules go in together."""
+    p = built / "policy"
+    subprocess.run(["semodule", "-n", "-i", str(p / "selsudo_login.pp"), str(p / "selsudo_login_guard.cil"),
+                    str(p / "selsudo_role_guard.cil"), str(p / "selsudo_deny_guard.cil"),
+                    str(p / "selsudo_myapp.pp")], check=True, capture_output=True)
+    listed = subprocess.run(["semodule", "-l"], check=True, capture_output=True, text=True).stdout.split()
+    assert {"selsudo_login", "selsudo_login_guard", "selsudo_role_guard", "selsudo_deny_guard",
+            "selsudo_myapp"} <= set(listed)
+
+
+def test_role_domain_cannot_read_certificates(built):
+    """The lean domain gets no cert_t read (private TLS keys). Checked in the policy just installed."""
+    import setools
+
+    pol = setools.SELinuxPolicy("/etc/selinux/targeted/policy/policy."
+                                + str(max(int(x.name.split(".")[1])
+                                          for x in Path("/etc/selinux/targeted/policy").glob("policy.*"))))
+    def cert_reads(domain):
+        return list(setools.TERuleQuery(pol, ruletype=["allow"], source=domain, target="cert_t",
+                                        tclass=["file"], perms={"read"}).results())
+
+    if not any(str(t) == "appadmin_t" for t in pol.types()):
+        pytest.skip("the policy file was not rebuilt by semodule -n in this container")
+    assert cert_reads("staff_t"), "the query must find staff_t's cert_t read, or it proves nothing"
+    assert cert_reads("selsudo_login_t"), "the login domain uses the user template, as staff_t"
+    assert cert_reads("appadmin_t") == []
+
+
+FORCED = """\
+name: forced
+roles:
+  shadowreader:
+    group: shadowreaders
+    files:
+      - {path: /etc/shadow, access: read}
+  etcreader:
+    group: etcreaders
+    files:
+      - {path: "/etc(/.*)?", access: read}
+"""
+
+
+def test_forced_paths_compile_and_link(tmp_path):
+    """--force grants shadow_t and etc_t. The base policy must take both rules (no neverallow), and
+    the etc_t role must be left out of the guard's attribute."""
+    import setools
+
+    rolefile = tmp_path / "forced.yaml"
+    rolefile.write_text(FORCED)
+    out = tmp_path / "out"
+    assert main(["generate", str(rolefile), "-o", str(out)]) == 1, "refused without --force"
+    assert main(["generate", "--force", str(rolefile), "-o", str(out)]) == 0
+    (target,) = list(out.iterdir())
+    p = target / "policy"
+    subprocess.run(["semodule", "-n", "-i", str(p / "selsudo_login.pp"), str(p / "selsudo_login_guard.cil"),
+                    str(p / "selsudo_role_guard.cil"), str(p / "selsudo_forced.pp")], check=True, capture_output=True)
+    pol = setools.SELinuxPolicy("/etc/selinux/targeted/policy/policy."
+                                + str(max(int(x.name.split(".")[1])
+                                          for x in Path("/etc/selinux/targeted/policy").glob("policy.*"))))
+    if not any(str(t) == "shadowreader_t" for t in pol.types()):
+        pytest.skip("the policy file was not rebuilt by semodule -n in this container")
+
+    def reads(domain, target_type):
+        return list(setools.TERuleQuery(pol, ruletype=["allow"], source=domain, target=target_type,
+                                        tclass=["file"], perms={"read"}).results())
+
+    assert reads("shadowreader_t", "shadow_t")
+    assert reads("etcreader_t", "etc_t")
+    attr = next(a for a in pol.typeattributes() if str(a) == "selsudo_role_domain")
+    members = {str(t) for t in attr.expand()}
+    assert "shadowreader_t" in members and "etcreader_t" not in members
+
+
+FULL = """\
+name: ops
+roles:
+  ops:
+    group: ops
+    full_root: true
+    deny:
+      - /etc/shadow
+      - /etc/opsdeny(/.*)?
+    deny_types:
+      - user_tmp_t
+"""
+
+
+def test_full_root_compiles_and_links(tmp_path):
+    """Full root: unconfined_domain links with the sudo role, and the fixed deny guard with the attributes."""
+    import setools
+
+    rolefile = tmp_path / "ops.yaml"
+    rolefile.write_text(FULL)
+    out = tmp_path / "out"
+    assert main(["generate", str(rolefile), "-o", str(out)]) == 0
+    (target,) = list(out.iterdir())
+    p = target / "policy"
+    subprocess.run(["semodule", "-n", "-i", str(p / "selsudo_login.pp"), str(p / "selsudo_login_guard.cil"),
+                    str(p / "selsudo_role_guard.cil"), str(p / "selsudo_deny_guard.cil"),
+                    str(p / "selsudo_ops.pp")], check=True, capture_output=True)
+    pol = setools.SELinuxPolicy("/etc/selinux/targeted/policy/policy."
+                                + str(max(int(x.name.split(".")[1])
+                                          for x in Path("/etc/selinux/targeted/policy").glob("policy.*"))))
+    if not any(str(t) == "ops_t" for t in pol.types()):
+        pytest.skip("the policy file was not rebuilt by semodule -n in this container")
+
+    def members(name):
+        return {str(t) for t in next(a for a in pol.typeattributes() if str(a) == name).expand()}
+
+    assert "ops_t" in members("selsudo_deny_domain") and "ops_t" not in members("selsudo_role_domain")
+    assert {"shadow_t", "selsudo_etc_opsdeny_t", "user_tmp_t"} <= members("selsudo_denied_type")
+    assert "ops_t" in members("unconfined_domain_type")
+    # The allow rules give the role shadow_t; only the constraint takes it away again.
+    assert list(setools.TERuleQuery(pol, ruletype=["allow"], source="ops_t", target="shadow_t",
+                                    tclass=["file"], perms={"read"}).results())
+    assert any("selsudo_deny_domain" in str(c) for c in pol.constraints())

@@ -1,0 +1,18 @@
+{
+  "name": "erobhal-selsudo",
+  "version": "0.8.0",
+  "author": "erobhal",
+  "summary": "Deploys the output of selsudo generate with Puppet resources only (no scripts, no exec of its own)",
+  "license": "MIT",
+  "source": "https://github.com/erobhal/selsudo",
+  "project_page": "https://github.com/erobhal/selsudo",
+  "issues_url": "https://github.com/erobhal/selsudo/issues",
+  "dependencies": [
+    { "name": "puppet/selinux", "version_requirement": ">= 6.0.0 < 7.0.0" },
+    { "name": "puppetlabs/stdlib", "version_requirement": ">= 9.0.0 < 11.0.0" }
+  ],
+  "operatingsystem_support": [
+    { "operatingsystem": "RedHat", "operatingsystemrelease": ["9", "10"] },
+    { "operatingsystem": "Rocky", "operatingsystemrelease": ["9", "10"] }
+  ]
+}

@@ -1,0 +1,299 @@
+import pytest
+
+from selsudo.model import RoleFileError, from_dict, load
+
+
+def role(**kw):
+    r = {"group": "devadmins", "files": [{"path": "/etc/myapp(/.*)?", "access": "manage"}]}
+    r.update(kw)
+    return {"name": "test", "roles": {"devadmin": r}}
+
+
+def problems(data):
+    with pytest.raises(RoleFileError) as e:
+        from_dict(data)
+    return "\n".join(e.value.problems)
+
+
+def test_minimal_role():
+    cfg = from_dict(role())
+    r = cfg.roles[0]
+    assert cfg.module == "selsudo_test"
+    assert (r.role, r.domain, r.user, r.group) == ("devadmin_r", "devadmin_t", "devadmin_u", "devadmins")
+    assert r.files[0].is_tree and r.files[0].base == "/etc/myapp"
+
+
+def test_example_loads():
+    from pathlib import Path
+    cfg = load(Path(__file__).resolve().parents[1] / "examples" / "myapp.yaml")
+    assert [r.name for r in cfg.roles] == ["appadmin", "applog"]
+
+
+@pytest.mark.parametrize("path", [
+    "/etc/shadow", "/etc/sudoers", "/etc/sudoers.d(/.*)?", "/etc/pam.d/sshd", "/root/x",
+    "/home/alice/.ssh(/.*)?", "/srv/app/.ssh/authorized_keys", "/usr/bin/foo", "/usr/libexec/x",
+    "/etc/selinux(/.*)?", "/etc/systemd/system/x.service", "/var/spool/cron(/.*)?", "/etc/cron.d/job",
+    "/etc/puppetlabs/puppet/puppet.conf",
+    # Read by root processes that can be made to run code.
+    "/etc/sysconfig/myapp", "/etc/default/myapp", "/etc/logrotate.d/myapp", "/etc/yum.repos.d/x.repo",
+    "/etc/dnf/dnf.conf", "/etc/pki/rpm-gpg/KEY", "/etc/rsyslog.d/myapp.conf", "/etc/bash_completion.d/x",
+    "/etc/profile.d/myapp.sh",
+    # Boot, kernel hooks, mounts, tuned, crypto policies, root's tools.
+    "/etc/dracut.conf.d(/.*)?", "/etc/kernel/install.d/x", "/etc/fstab", "/etc/exports", "/etc/tuned(/.*)?",
+    "/etc/crypto-policies(/.*)?", "/etc/gitconfig", "/etc/vimrc", "/etc/alternatives/python",
+    "/var/lib/rpm(/.*)?",
+])
+def test_sensitive_paths_refused(path):
+    assert "root outside the role" in problems(role(files=[{"path": path, "access": "read"}]))
+
+
+@pytest.mark.parametrize("path", [
+    # Outside the application roots, refused whatever the denylist says.
+    "/usr/local/lib/python3.9/site-packages(/.*)?", "/usr/share/vim(/.*)?", "/usr/share/perl5/strict.pm",
+    "/usr/local/share(/.*)?", "/run/systemd/system.control(/.*)?", "/run/udev/rules.d(/.*)?",
+    "/usr/share/bash-completion(/.*)?", "/tmp/x", "/mnt/data(/.*)?",
+])
+def test_paths_outside_application_roots_refused(path):
+    assert "is not below an application directory" in problems(role(files=[{"path": path, "access": "read"}]))
+
+
+@pytest.mark.parametrize("path", ["/etc/myapp(/.*)?", "/opt/myapp(/.*)?", "/srv/myapp(/.*)?",
+                                  "/var/lib/myapp(/.*)?", "/var/log/myapp(/.*)?", "/var/cache/myapp(/.*)?",
+                                  "/var/spool/myapp(/.*)?", "/etc/myapp.conf"])
+def test_application_paths_accepted(path):
+    assert from_dict(role(files=[{"path": path, "access": "manage"}])).roles[0].files[0].path == path
+
+
+@pytest.mark.parametrize("path", ["/etc(/.*)?", "/var/log(/.*)?", "/usr(/.*)?"])
+def test_trees_containing_sensitive_or_system_paths_refused(path):
+    assert problems(role(files=[{"path": path, "access": "read"}]))
+
+
+@pytest.mark.parametrize("path", ["/etc/my*app", "/etc/myapp/../shadow", "etc/myapp", "/etc/myapp\n",
+                                  "/etc/my app"])
+def test_non_literal_paths_refused(path):
+    assert problems(role(files=[{"path": path, "access": "read"}]))
+
+
+def test_control_characters_in_description_refused():
+    assert "description" in problems(role(description="x\n')\nallow devadmin_t shadow_t:file read;"))
+
+
+@pytest.mark.parametrize("name", ["Dev", "dev-admin", "1dev", "selsudo_x", "a__b", "x" * 31])
+def test_bad_role_names(name):
+    data = role()
+    data["roles"] = {name: data["roles"]["devadmin"]}
+    assert problems(data)
+
+
+@pytest.mark.parametrize("name", ["login", "login_guard", "selsudo"])
+def test_reserved_module_names(name):
+    data = role()
+    data["name"] = name
+    assert "reserved" in problems(data)
+
+
+@pytest.mark.parametrize("group", ["a b", "%admins", "-x", "a\nb", ""])
+def test_bad_group_names(group):
+    assert "group" in problems(role(group=group))
+
+
+def test_group_shared_by_two_roles_refused():
+    data = role()
+    data["roles"]["other"] = dict(data["roles"]["devadmin"])
+    assert "already the group of role devadmin" in problems(data)
+
+
+def test_role_granting_nothing_refused():
+    assert "grants nothing" in problems(role(files=[]))
+
+
+def test_unknown_keys_refused():
+    assert "unknown key 'scripts'" in problems(role(scripts=[]))
+    data = role()
+    data["target"] = "el9"
+    assert "unknown key 'target'" in problems(data)
+
+
+def test_bad_access_and_service():
+    assert "access must be" in problems(role(files=[{"path": "/etc/myapp", "access": "write"}]))
+    assert "allow must be" in problems(role(services=[{"unit": "x.service", "allow": ["kill"]}]))
+    assert "unit must be" in problems(role(services=[{"unit": "x.socket", "allow": ["start"]}]))
+
+
+def test_file_name_must_be_safe(tmp_path):
+    p = tmp_path / "-x.yaml"
+    p.write_text("name: x\nroles: {}\n")
+    with pytest.raises(RoleFileError, match="role file names"):
+        load(p)
+
+
+# --force: refusals for safety reasons become warnings; errors in the form of the file do not.
+
+def test_refusal_names_force():
+    assert "--force accepts it" in problems(role(files=[{"path": "/etc/shadow", "access": "read"}]))
+
+
+@pytest.mark.parametrize("path", ["/etc/shadow", "/root/.ssh(/.*)?", "/tmp/x", "/etc(/.*)?", "/usr/bin/foo"])
+def test_force_turns_safety_refusals_into_warnings(path):
+    cfg = from_dict(role(files=[{"path": path, "access": "read"}]), force=True)
+    fa = cfg.roles[0].files[0]
+    assert fa.path == path and fa.forced
+    assert len(cfg.warnings) == 1 and "accepted with --force" in cfg.warnings[0]
+
+
+def test_force_does_not_warn_about_ordinary_paths():
+    assert from_dict(role(), force=True).warnings == []
+
+
+@pytest.mark.parametrize("files", [
+    [{"path": "/etc/myapp/../shadow", "access": "read"}],
+    [{"path": "/etc/my*app", "access": "read"}],
+    [{"path": "/etc/shadow", "access": "read", "extra": 1}],
+    [{"path": "/etc/shadow", "access": "write"}],
+])
+def test_force_keeps_errors_in_the_form_of_the_file(files):
+    with pytest.raises(RoleFileError):
+        from_dict(role(files=files), force=True)
+
+
+# full_root with a deny list
+
+def full(**kw):
+    r = {"group": "ops", "full_root": True, "deny": ["/etc/shadow", "/etc/myapp/secret(/.*)?"]}
+    r.update(kw)
+    return {"name": "ops", "roles": {"ops": r}}
+
+
+def test_full_root_role():
+    r = from_dict(full()).roles[0]
+    assert r.full_root and [fa.path for fa in r.deny] == ["/etc/shadow", "/etc/myapp/secret(/.*)?"]
+    assert r.files == [] and r.services == []
+
+
+def test_deny_paths_need_no_force():
+    # Denying is never unsafe: sensitive paths and paths outside the application directories are fine.
+    assert from_dict(full(deny=["/etc/shadow", "/tmp/x", "/root/.ssh(/.*)?"])).warnings == []
+
+
+@pytest.mark.parametrize("kw,msg", [
+    ({"deny": []}, "needs at least one deny path"),
+    ({"deny": None}, "needs at least one deny path"),
+    ({"files": [{"path": "/etc/myapp", "access": "read"}]}, "a full_root role gets everything"),
+    ({"services": [{"unit": "x.service", "allow": ["start"]}]}, "a full_root role gets everything"),
+    ({"full_root": "yes"}, "full_root: true or false"),
+    ({"deny": ["/etc(/.*)?"]}, "too broad"),
+    ({"deny": ["/etc/my*"]}, "only literal paths"),
+    ({"deny": ["/etc/../shadow"]}, "contains '.' or '..'"),
+    ({"deny": ["/etc/shadow", "/etc/shadow"]}, "appears twice"),
+    ({"deny": [{"path": "/etc/shadow"}]}, "a path, for example"),
+])
+def test_full_root_errors(kw, msg):
+    assert msg in problems(full(**kw))
+
+
+def test_deny_only_for_full_root():
+    assert "only for full_root roles" in problems(role(deny=["/etc/shadow"]))
+
+
+# deny_types: existing types denied as they are, also for files created later
+
+def test_deny_types_alone_or_with_paths():
+    r = from_dict(full(deny_types=["user_tmp_t", "initrc_tmp_t"])).roles[0]
+    assert r.deny_types == ["user_tmp_t", "initrc_tmp_t"] and len(r.deny) == 2
+    only = {"group": "ops", "full_root": True, "deny_types": ["user_tmp_t"]}
+    r = from_dict({"name": "ops", "roles": {"ops": only}}).roles[0]
+    assert r.deny == [] and r.deny_types == ["user_tmp_t"]
+
+
+@pytest.mark.parametrize("value,msg", [
+    (["bin_t"], "bin_t cannot be denied"),
+    (["shell_exec_t"], "cannot be denied"),
+    (["etc_t"], "cannot be denied"),
+    (["user_tmp"], "an SELinux file type"),
+    (["User_tmp_t"], "an SELinux file type"),
+    (["user_tmp_t:file"], "an SELinux file type"),
+    ([{"type": "user_tmp_t"}], "an SELinux file type"),
+    (["user_tmp_t", "user_tmp_t"], "appears twice"),
+    ("user_tmp_t", "expected list"),
+])
+def test_deny_types_errors(value, msg):
+    assert msg in problems(full(deny_types=value))
+
+
+def test_deny_types_only_for_full_root():
+    assert "deny_types: only for full_root roles" in problems(role(deny_types=["user_tmp_t"]))
+
+
+def test_full_root_needs_a_path_or_a_type():
+    only = {"group": "ops", "full_root": True, "deny_types": []}
+    assert "at least one deny path or deny type" in problems({"name": "ops", "roles": {"ops": only}})
+
+
+# commands: what members may run through sudo (0.7.0).
+
+def test_commands_missing_means_all_with_a_warning():
+    from selsudo.model import sudo_all_warnings
+    cfg = from_dict(role())
+    assert cfg.roles[0].sudo_commands() is None
+    assert len(sudo_all_warnings(cfg)) == 1
+    assert cfg.roles[0].sudoers("selsudo_test") == "%devadmins ALL=(root) ROLE=devadmin_r TYPE=devadmin_t ALL\n"
+
+
+def test_commands_become_an_alias():
+    from selsudo.model import sudo_all_warnings
+    cfg = from_dict(role(commands=["/usr/bin/cat", "/usr/bin/tail -n 100 /var/log/myapp/*"]))
+    assert sudo_all_warnings(cfg) == []
+    assert cfg.roles[0].sudoers("selsudo_test") == (
+        "Cmnd_Alias SELSUDO_TEST_DEVADMIN = /usr/bin/cat, /usr/bin/tail -n 100 /var/log/myapp/*\n"
+        "%devadmins ALL=(root) ROLE=devadmin_r TYPE=devadmin_t SELSUDO_TEST_DEVADMIN\n")
+
+
+def test_services_add_their_systemctl_commands():
+    svc = [{"unit": "myapp.service", "allow": ["start", "stop", "status"]}]
+    r = from_dict(role(services=svc, commands=[])).roles[0]
+    assert r.sudo_commands() == [
+        "/usr/bin/systemctl start myapp.service", "/usr/bin/systemctl start myapp",
+        "/usr/bin/systemctl stop myapp.service", "/usr/bin/systemctl stop myapp",
+        "/usr/bin/systemctl restart myapp.service", "/usr/bin/systemctl restart myapp",
+        "/usr/bin/systemctl status myapp.service", "/usr/bin/systemctl status myapp",
+    ]
+    # enable only for the listed unit: closes the gap where systemd lets any unit be enabled.
+    r = from_dict(role(services=[{"unit": "a.service", "allow": ["enable"]}], commands=[])).roles[0]
+    assert r.sudo_commands() == ["/usr/bin/systemctl enable a.service", "/usr/bin/systemctl enable a"]
+
+
+def test_empty_commands_without_services_runs_nothing():
+    assert "the role may run no command" in problems(role(commands=[]))
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat", "ALL", "/usr/bin/cat, /usr/bin/bash", "/usr/bin/cat:", "/usr/bin/env A=1 sh", "/usr/bin/cat \\",
+    "/usr/bin/cat # x", '/usr/bin/cat "a b"', "/usr/bin/cat  two-spaces", "/usr/bin/cat\t/x", "/usr/bin/cat\n",
+    "/usr/bin/../bin/bash", "!/usr/bin/cat", "/usr/bin/cat !x", "",
+])
+def test_command_form_refused(cmd):
+    assert "commands/0" in problems(role(commands=[cmd]))
+
+
+def test_command_twice_refused():
+    assert "appears twice" in problems(role(commands=["/usr/bin/cat", "/usr/bin/cat"]))
+
+
+def test_commands_not_for_full_root():
+    r = {"group": "ops", "full_root": True, "deny": ["/etc/shadow"], "commands": ["/usr/bin/cat"]}
+    assert "commands: a full_root role gets everything" in problems({"name": "ops", "roles": {"ops": r}})
+
+
+# A key left empty in YAML (null) is an error for every list: `commands:` with nothing after it must not
+# quietly mean "only the systemctl commands", nor `deny:` an empty deny list.
+
+@pytest.mark.parametrize("data,where", [
+    (role(files=None), "roles/devadmin/files: expected list, got NoneType"),
+    (role(services=None), "roles/devadmin/services: expected list, got NoneType"),
+    (role(commands=None), "roles/devadmin/commands: expected list, got NoneType"),
+    (full(deny=None), "roles/ops/deny: expected list, got NoneType"),
+    (full(deny_types=None), "roles/ops/deny_types: expected list, got NoneType"),
+])
+def test_empty_list_key_is_an_error(data, where):
+    assert where in problems(data)

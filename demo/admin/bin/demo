@@ -1,0 +1,78 @@
+#!/bin/bash
+# Everyday commands of the demo, run on the admin server.
+#
+#   demo users                          LDAP accounts and the members of each group
+#   demo group add GROUP                new, empty group in LDAP (a new role file needs its groups)
+#   demo member add|remove USER GROUP   change a group in LDAP, then empty SSSD's cache on the targets
+#   demo run [el9|el10]                 run the Puppet agent now (default: both)
+#   demo check [el9|el10]               selsudo check on the target (read-only, nothing left behind)
+#   demo ssh el9|el10 [command]         shell on a target as demoadmin (unconfined, full sudo)
+#   demo passwords                      the generated demo passwords
+set -euo pipefail
+SUFFIX=dc=selsudo,dc=test
+# The help is the comment block at the top, up to the first line that is not a comment.
+usage() { awk 'NR > 1 && !/^#/ {exit} NR > 1 {sub(/^# ?/, ""); print}' "$0" >&2; exit 1; }
+# Checked in the shell itself first: inside $(...) a usage error would only end the subshell.
+targets() {
+    case ${1:-all} in el9 | el10 | all) ;; *) usage ;; esac
+    case ${1:-all} in el9) echo demo-el9 ;; el10) echo demo-el10 ;; all) echo demo-el9 demo-el10 ;; esac
+}
+# ssh as demoadmin even when called through sudo, so the lab key and known hosts are always the same.
+on() { if [ "$(id -un)" = demoadmin ]; then ssh -q "$@"; else runuser -u demoadmin -- ssh -q "$@"; fi; }
+
+case ${1:-} in
+users)
+    ldapsearch -x -LLL -b "ou=people,$SUFFIX" '(objectClass=posixAccount)' uid cn | grep -E '^(uid|cn):'
+    echo
+    ldapsearch -x -LLL -b "ou=groups,$SUFFIX" '(objectClass=posixGroup)' cn memberUid | grep -E '^(cn|memberUid):|^$'
+    ;;
+group)
+    group=${3:-}
+    [[ ${2:-} = add && $group =~ ^[a-z][a-z0-9_-]*$ ]] || usage
+    pw=$(awk '$1 == "ldap-admin" {print $2}' /demo/passwords.txt)
+    gid=$(ldapsearch -x -LLL -b "ou=groups,$SUFFIX" '(objectClass=posixGroup)' gidNumber \
+        | awk '$1 == "gidNumber:" && $2 > max {max = $2} END {print max + 1}')
+    printf 'dn: cn=%s,ou=groups,%s\nobjectClass: posixGroup\ncn: %s\ngidNumber: %s\n' \
+        "$group" "$SUFFIX" "$group" "$gid" \
+        | ldapadd -x -D "cn=admin,$SUFFIX" -y <(printf '%s' "$pw")
+    for h in $(targets); do
+        on "$h" sudo sss_cache -E && echo "$h: SSSD cache emptied" || echo "$h: not reachable" >&2
+    done
+    ;;
+member)
+    op=${2:-} user=${3:-} group=${4:-}
+    case $op in add) change=add ;; remove) change=delete ;; *) usage ;; esac
+    [[ $user =~ ^[a-z][a-z0-9_-]*$ && $group =~ ^[a-z][a-z0-9_-]*$ ]] || usage
+    pw=$(awk '$1 == "ldap-admin" {print $2}' /demo/passwords.txt)
+    printf 'dn: cn=%s,ou=groups,%s\nchangetype: modify\n%s: memberUid\nmemberUid: %s\n' \
+        "$group" "$SUFFIX" "$change" "$user" \
+        | ldapmodify -x -D "cn=admin,$SUFFIX" -y <(printf '%s' "$pw")
+    for h in $(targets); do
+        on "$h" sudo sss_cache -E && echo "$h: SSSD cache emptied" || echo "$h: not reachable" >&2
+    done
+    echo "Takes effect at the next login."
+    ;;
+run)
+    targets "${2:-all}" > /dev/null
+    for h in $(targets "${2:-all}"); do
+        echo "=== $h"
+        on "$h" sudo /opt/puppetlabs/bin/puppet agent -t || true
+    done
+    ;;
+check)
+    targets "${2:-all}" > /dev/null
+    for h in $(targets "${2:-all}"); do
+        echo "=== $h"
+        on "$h" sudo python3 - < /opt/selsudo/src/selsudo/check.py || true
+    done
+    ;;
+ssh)
+    case ${2:-} in el9 | el10) ;; *) usage ;; esac
+    h=$(targets "$2"); shift 2
+    exec ssh "$h" "$@"
+    ;;
+passwords)
+    cat /demo/passwords.txt
+    ;;
+*) usage ;;
+esac

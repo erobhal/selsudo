@@ -1,0 +1,13 @@
+# Role file for tests/live/forced.sh: both paths are refused without `selsudo generate --force`.
+name: forced
+roles:
+  shadowreader:
+    group: shadowreaders
+    description: Reads the password hashes (a sensitive type, kept)
+    files:
+      - {path: /etc/shadow, access: read}
+  etcreader:
+    group: etcreaders
+    description: Reads all of /etc (a system directory, keeps etc_t, no role guard)
+    files:
+      - {path: "/etc(/.*)?", access: read}

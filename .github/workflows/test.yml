@@ -1,0 +1,77 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install ruff==0.17.4
+      - run: ruff check src tests
+      - name: Install as the README says
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install .
+          .venv/bin/selsudo lint examples/myapp.yaml
+      - name: shellcheck
+        run: >-
+          shellcheck -x tools/*.sh tools/bin/selsudo tests/live/*.sh testvm/bin/*
+          demo/compose.sh demo/admin/bin/* demo/vms/demo-vms
+      - name: Tag matches the code version
+        if: github.ref_type == 'tag'
+        run: bash tools/check-tag.sh "$GITHUB_REF_NAME"
+
+  policy:
+    # Unit tests plus the policy tests: build the modules and link them against the target's own policy
+    # (semodule -n, no SELinux kernel needed). Same packages as build/Dockerfile.
+    name: policy (el${{ matrix.el }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        el: ["9", "10"]
+    container: docker.io/rockylinux/rockylinux:${{ matrix.el }}
+    steps:
+      - name: Install tools
+        run: |
+          dnf -y install dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf -y install selinux-policy-targeted selinux-policy-devel \
+            policycoreutils policycoreutils-python-utils policycoreutils-devel \
+            checkpolicy setools-console python3-setools \
+            python3 python3-pyyaml python3-pytest \
+            make m4 tar git
+      - uses: actions/checkout@v5
+      - name: Tests
+        env:
+          PYTHONPATH: src
+        run: python3 -m pytest -v
+
+  images:
+    # The Dockerfiles and the scripts that build them, run as a user would on a machine with local Docker:
+    # build and test VM images (tools/lab.sh), then the demo images (demo/compose.sh). Booting VMs needs KVM,
+    # which hosted runners do not have, so the live tests stay manual.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and test VM images
+        run: tools/lab.sh build
+      - name: Demo images
+        run: demo/compose.sh build
+      - name: Demo compose file
+        run: docker compose -f demo/compose.yaml config --quiet
+      - name: Unit tests in the built image
+        run: tools/remote.sh el9 "pytest -q"
+      - name: The README's quick start
+        run: |
+          OUT=out tools/remote.sh el9 "selsudo generate examples/myapp.yaml"
+          test -f out/el9/policy/selsudo_myapp.pp
