@@ -2,6 +2,14 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `selsudo customizations`: turns a reference server's local SELinux changes (`semanage export`) and the
+  labels that differ from the rules (`restorecon -Rnv`) into a Puppet class for `puppet-selinux`, to apply the
+  same changes to every server set up the same way.
+
 ## [0.8.0] - 2026-12-07
 
 The first public release. The entries below compare it with 0.7.0, which was used before the project was

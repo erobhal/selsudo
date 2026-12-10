@@ -1,4 +1,4 @@
-"""selsudo generate | lint | check | web"""
+"""selsudo generate | lint | check | web | customizations"""
 
 from __future__ import annotations
 
@@ -119,6 +119,45 @@ def cmd_lint(args: argparse.Namespace) -> int:
     return 0
 
 
+CLASS_NAME = r"[a-z][a-z0-9_]*(::[a-z][a-z0-9_]*)*"
+
+
+def cmd_customizations(args: argparse.Namespace) -> int:
+    import re
+
+    from selsudo.customizations import DEFAULT_IGNORE, is_empty, run
+
+    if not (args.semanage or args.restorecon):
+        print("ERROR give --semanage, --restorecon or both", file=sys.stderr)
+        return 1
+    if not re.fullmatch(CLASS_NAME, args.class_name):
+        print(f"ERROR --class {args.class_name}: not a Puppet class name", file=sys.stderr)
+        return 1
+    try:
+        ignore = args.ignore if args.no_default_ignore else [*DEFAULT_IGNORE, *args.ignore]
+        text, c = run(args.semanage, args.restorecon, args.class_name, ignore, __version__)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"ERROR {e}", file=sys.stderr)
+        return 1
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    proposed = sum(1 for f in c.fcontexts if f.source == "restorecon")
+    print(f"NOTE  {len(c.fcontexts) - proposed} file context rules, {len(c.equivalences)} equivalences, "
+          f"{len(c.ports)} ports, {len(c.booleans)} booleans, {len(c.permissive)} permissive domains; "
+          f"{proposed} proposed from restorecon; {len(c.skipped)} lines not converted", file=sys.stderr)
+    if is_empty(c):
+        print("NOTE  nothing to convert: no local SELinux rules, and no labels that differ from the rules. "
+              "AVC records can still show what is missing: fix it on this server with semanage, then "
+              "export again", file=sys.stderr)
+    if args.output:
+        print(f"wrote {args.output}", file=sys.stderr)
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     from selsudo import check
 
@@ -149,6 +188,22 @@ def main(argv: list[str] | None = None) -> int:
                     help="warn about groups this host's name service does not know (on a host that sees the "
                          "servers' directory, for example through SSSD)")
     lt.set_defaults(func=cmd_lint)
+    from selsudo import customizations
+
+    cu = sub.add_parser("customizations", help="a reference server's local SELinux changes as Puppet code",
+                        description=customizations.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cu.add_argument("--semanage", metavar="FILE", help="output of `semanage export` on the reference server")
+    cu.add_argument("--restorecon", metavar="FILE",
+                    help="output of `restorecon -Rnv /` (or of chosen directories) on the reference server")
+    cu.add_argument("--class", dest="class_name", default="profile::selinux_customizations",
+                    help="name of the Puppet class to write (default: %(default)s)")
+    cu.add_argument("--ignore", action="append", default=[], metavar="PATH",
+                    help="leave out restorecon findings under this path; repeat for more")
+    cu.add_argument("--no-default-ignore", action="store_true",
+                    help=f"also report {', '.join(customizations.DEFAULT_IGNORE)} (runtime and temporary "
+                         "files, left out by default)")
+    cu.add_argument("-o", "--output", help="write here; default: standard output")
+    cu.set_defaults(func=cmd_customizations)
     c = sub.add_parser("check", help="read-only report on a server")
     c.add_argument("files", nargs="*", help="check/*.json from generate; default /etc/selsudo/*.json")
     c.set_defaults(func=cmd_check)

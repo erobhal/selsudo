@@ -402,6 +402,59 @@ It changes nothing. It reports (exit code 1 on any ERROR):
   or whose label on disk differs (restorecon missing);
 - every exception a module was built with `--force` for, as a WARN, on every run.
 
+### Local SELinux changes as Puppet code (`selsudo customizations`)
+
+Not part of the roles, but needed before enforcing on most servers: software outside the paths and ports
+the SELinux policy knows needs local rules (a data directory under `/data`, an application on port 8091).
+Servers that are set up the same way need the same rules. Find and fix them on one reference server per kind
+of server, then let Puppet apply them to all:
+
+1. On the reference server, in permissive mode, read the AVC records and fix their causes with `semanage`
+   and `restorecon` until none are left.
+2. Save what the server has now, with the operating system's own commands (nothing is installed on it):
+
+   ```bash
+   sudo semanage export > semanage.txt
+   sudo restorecon -Rnv / > restorecon.txt 2>/dev/null   # changes nothing; or name the data directories
+   ```
+
+3. Copy both files to the host where selsudo is installed (`scp db01:semanage.txt db01:restorecon.txt .`)
+   and turn them into a Puppet class there:
+
+   ```bash
+   selsudo customizations --semanage semanage.txt --restorecon restorecon.txt \
+       --class profile::db_selinux -o db_selinux.pp
+   ```
+
+4. Review the class, put its resources in the profile that creates the path or opens the port, and deploy as
+   usual. Every server with that profile gets the rules, also servers added later.
+
+Steps 1 to 3 are done once per kind of server, not once per server. The command only uses the Python
+standard library, so it also runs from a clone without installing: `PYTHONPATH=src python3 -m selsudo
+customizations ...`.
+
+It writes resources for Vox Pupuli's `puppet-selinux`:
+
+| On the server | In the Puppet class |
+|---|---|
+| `fcontext -a -t TYPE 'PATH(/.*)?'` | `selinux::fcontext`, and `selinux::exec_restorecon` for the path when it is a plain one |
+| `fcontext -a -e TARGET PATH` | `selinux::fcontext::equivalence`, and `selinux::exec_restorecon` |
+| `port -a -t TYPE -p tcp\|udp PORT[-PORT]` | `selinux::port` |
+| `boolean -m -1\|-0 NAME` | `selinux::boolean` |
+| `permissive -a DOMAIN` | `selinux::permissive`, marked as a stopgap |
+| A tree that `restorecon -Rnv` would relabel | A **proposed** `selinux::fcontext` with the label it has now |
+
+The last row catches labels set without a rule, by `chcon` or by a Puppet `file` resource with `seltype`
+(`puppetlabs-postgresql` does this for its data directory). They give no AVC records, but the next relabel
+resets them, and in enforcing mode the service then fails. A tree is folded into its parent when both have
+the same label; `/dev`, `/run`, `/tmp` and `/var/tmp` are left out (`--no-default-ignore`, `--ignore PATH`).
+Login mappings, SELinux users, modules and other kinds are listed as not converted. MLS levels other than
+`s0` are not carried over.
+
+The output is a proposal. A label that was wrong to begin with is proposed as it is, so review every entry.
+If the files mirror a standard directory, an equivalence (`/data/pgsql` as `/var/lib/pgsql`) is usually
+better than the proposed rule.
+
 ## 6. What selsudo does not protect against
 
 | Gap | Result | What to do |
