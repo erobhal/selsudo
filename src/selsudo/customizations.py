@@ -183,7 +183,7 @@ def escape_path(path: str) -> str:
 def restorecon_path(pathspec: str) -> str | None:
     """The directory to relabel for a rule, when the rule names one plain path (with or without the
     usual (/.*)? suffix). None for other regular expressions."""
-    base = pathspec[: -len(TREE_SUFFIX)] if pathspec.endswith(TREE_SUFFIX) else pathspec
+    base = pathspec.removesuffix(TREE_SUFFIX)
     plain = re.sub(r"\\(.)", r"\1", base)
     if not plain.startswith("/") or REGEX_SPECIALS.search(re.sub(r"\\.", "", base)):
         return None
