@@ -2,6 +2,13 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- A plain-language introduction at the top of the README, and a draft implementation guide
+  (`docs/implementation-guide.md`): central logging, then SELinux, then selsudo.
+
 ## [0.8.0] - 2026-12-07
 
 The first public release. The entries below compare it with 0.7.0, which was used before the project was
