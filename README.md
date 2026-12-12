@@ -1,5 +1,53 @@
 # selsudo
 
+selsudo turns a short description of an administrator role into the SELinux and sudo configuration that
+limits that role on Red Hat Enterprise Linux and similar systems, and checks on each server that the limit
+is in place.
+
+## The problem
+
+Administrators of Linux servers get their rights through *sudo*: a list of the commands each person may run
+as the system's superuser, *root*. The list is a weak limit. Many permitted commands can start other
+commands: an editor allowed for one configuration file can open a command prompt with full root rights. A
+"limited" administrator then has full control, and the log only shows that the editor was opened.
+
+SELinux, which is built into the operating system, can set a real limit: it decides which files and services
+a process may touch, whatever the process is. Red Hat ships a few ready-made administrator roles of this kind,
+but they are fixed to standard software and paths. A role for your own applications needs a policy written
+for them, and writing one takes specialist knowledge that few administrators have. That is why the
+limit is rarely used.
+
+## What selsudo adds
+
+SELinux does the limiting. selsudo makes it practical to use:
+
+- **Roles for your own applications,** not only for the standard software that Red Hat's ready-made roles
+  cover.
+- **A role is a short file:** which group, which files and services it manages, and what is always kept from
+  it. selsudo writes the policy, the SELinux users and roles, the file labels and the sudo rules from it.
+- **It refuses settings that would undo the limit,** such as a role that could change the files that decide
+  its own rights, and it checks all role files together for conflicts.
+- **It closes known ways around a confined sudo role** that a hand-written setup tends to miss.
+- **It checks each server,** read-only: is SELinux enforcing, are the roles and mappings in place, has
+  anything drifted.
+- **It is deployed with Puppet** as ordinary files and SELinux modules. Nothing extra runs on the servers, and
+  what is deployed keeps working without selsudo.
+
+What it does not do: it does not record sessions or manage passwords (other tools do, and work alongside it),
+and a few people still need full root. Section 6 lists the gaps we know of.
+
+## Introducing it
+
+SELinux is often turned off, so the [implementation guide](docs/implementation-guide.md) starts before
+selsudo: central logging of administrator activity, then SELinux in a mode that only reports what it would
+block, then the roles. Each step is useful on its own.
+
+selsudo is free software (MIT license), tested in a lab on Rocky Linux 9 and 10, not yet in production.
+
+---
+
+*The technical description starts here.*
+
 selsudo gives you simple SELinux admin roles for sudo, managed per group. It's developed and tested on Rocky
 Linux 9 and 10, but the idea isn't tied to Rocky, and you can
 [add other operating systems](#adding-another-operating-system). It's for administrators who want to give a
