@@ -1,7 +1,7 @@
 # Implementation guide: central logging, SELinux and selsudo
 
 Draft, 2026-12-13. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
-(`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 5 (enforcing mode) is tested on `web01` and `db01`. Part 2 step 4
+(`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 5 (enforcing mode) is tested on all three. Part 2 step 4
 uses a command that is not in a release yet. Part 3 (selsudo) follows.
 
 ## About this guide
@@ -1031,8 +1031,30 @@ sudo ausearch -m AVC,USER_AVC -ts recent -i     # <no matches>
 If something is still missing, you get a record and the service keeps working. In enforcing mode you would
 find out at the next reboot, with a service that does not start.
 
-**Do this.** For one server, in the example `web01`. On `db01` the same Hiera line was the whole change: it
-needed no boolean and no port, only the file rule from step 4, which was already in place.
+Last, check that the server's main job has run at all, and in which domain. No records means either that
+everything the program did was allowed, or that its domain is not confined. Some domains are allowed almost
+everything: `unconfined_service_t` (Puppet runs in it), `unconfined_t` (people who log in) and `spc_t`.
+
+On `admin01`, where the administration tools run in containers, the audit log had no records at all, but no
+container had ever run there. A test in permissive mode:
+
+```bash
+sudo docker run --rm alpine cat /proc/self/attr/current      # system_u:system_r:spc_t:s0
+sudo docker run --rm -v /etc/hostname:/h:ro alpine cat /h    # admin01.example.com
+sudo ausearch -m AVC,USER_AVC -ts recent -i                  # <no matches>
+```
+
+The first command prints the container's own label. Docker CE from Docker's repository does not label its
+containers unless `"selinux-enabled": true` is set in `/etc/docker/daemon.json`, so they run as `spc_t`
+("super privileged container"). That gives no records, and the containers work the same in enforcing mode.
+But SELinux does not protect the server from them: a container started with sudo that mounts `/` can read and
+change everything. Turning the setting on gives each container `container_t` and its own categories, and
+then every mounted directory needs `:z` or `:Z`. That is a decision of its own, and this guide does not make
+it in this step.
+
+**Do this.** For one server, in the example `web01`. On `db01` and `admin01` the same Hiera line was the whole
+change: `db01` needed only the file rule from step 4, which was already in place, and `admin01` needed
+nothing.
 
 1. In the server's Hiera file, `hiera/nodes/web01.example.com.yaml`, change the mode:
 
@@ -1052,15 +1074,18 @@ needed no boolean and no port, only the file rule from step 4, which was already
    the change from there. Open it before you merge, not just before your own Puppet run: once r10k has
    deployed production, the next scheduled run switches the mode, and it may come first.
 
-4. Merge and push. Check `git status -sb` and wait for r10k, as in step 4. Then, in the open session:
+4. Merge and push. Check `git status -sb` and wait for r10k, as in step 4. Then, in the open session, run
+   `getenforce` first. If it already says `Enforcing`, the scheduled run made the switch: go on to the check.
+   Otherwise:
 
    ```bash
    sudo /opt/puppetlabs/bin/puppet agent -t
    ```
 
-   The same two lines come, without `(noop)`. If no changes come, either the run was too early and got the old
-   catalog, or the switch is already made. `getenforce` tells which. On `db01` the run at 17:22 was too early,
-   and the scheduled run made the switch at 17:27:53, before the next manual run.
+   The same two lines come, without `(noop)`. If no changes come and `getenforce` still says `Permissive`, the
+   run was too early and got the old catalog: wait a minute and run it again. On `db01` the run at 17:22 was too
+   early, and the scheduled run made the switch at 17:27:53, before the next manual run. On `admin01` two runs
+   were too early, and the third, at 18:27:01, made the switch a minute before the scheduled run.
 
 **Check.** In the open session:
 
@@ -1088,6 +1113,9 @@ systemctl is-active postgresql                      # active
 sudo -u postgres psql -d appdb -Atc 'select current_database(), now()'
 ```
 
+On `admin01`, run the two `docker run` lines from "Before you switch" again. Since every login goes through
+`admin01`, make the new login go on from there to another server too (`ssh web01`).
+
 **Expected result.** All three pages answer `200`: the file rule, the port and the boolean work. `sudo id`
 shows `uid=0(root)`. The `logger` line reaches the log server. `ausearch` answers `<no matches>`, and the new
 login works. The next scheduled Puppet run changes nothing.
@@ -1108,6 +1136,12 @@ Log in again after a minute, and run the checks above with `-ts boot` instead of
 server was up in about a minute, with no records and no failed services. On `db01` PostgreSQL started by itself
 8 seconds after boot, as `postgresql_t` and before any Puppet run: at boot, what counts is the labels on disk
 and the equivalence rule in the local policy. There were no records, and `restorecon -Rn /` listed nothing.
+On `admin01` Docker started by itself 7 seconds after boot, as `container_runtime_t`, and a container started
+as `spc_t`, with no records.
+
+Before you reboot the server that every login goes through (`admin01` here), make sure you have a console that
+does not go through it: the hypervisor's console, iLO or iDRAC. While it reboots there is no other way in, and
+if sshd should not come up in enforcing mode, the console is the only way to undo the change.
 
 **If something breaks.** In the open session:
 
@@ -1122,3 +1156,6 @@ sudo /opt/puppetlabs/bin/puppet agent --disable "SELinux enforcing rollback"
 
 Take the next server when the first has run in enforcing mode for a while, ideally with the same jobs that
 you waited for in step 3.
+
+In the lab all three servers run in enforcing mode, and each has passed a reboot, with no records after the
+switch. The services are confined. The people who log in, Puppet and the containers on `admin01` are not.
