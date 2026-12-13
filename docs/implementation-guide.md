@@ -1,8 +1,8 @@
 # Implementation guide: central logging, SELinux and selsudo
 
 Draft, 2026-12-13. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
-(`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 4 uses a command that is not in a release yet. Part 3
-(selsudo) follows.
+(`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 5 (enforcing mode) is tested on `web01` and `db01`. Part 2 step 4
+uses a command that is not in a release yet. Part 3 (selsudo) follows.
 
 ## About this guide
 
@@ -655,6 +655,19 @@ On `web01`, the AVC records show nginx reading `/data/www` (`default_t`) and con
 (The lines are shortened. To get the same short form:
 `sudo ausearch -m AVC,USER_AVC -ts boot -i | grep denied | grep -o -E '\{ [a-z_ ]+\}|comm=[^ ]+|(path|name|dest)=[^ ]+|tcontext=[^ ]+' | paste -sd' ' | sed 's/{ /\n{ /g'`.)
 
+After the port got the label `http_port_t` (step 2 below), the same access came back, now with the new
+label:
+
+```text
+12/12/2026 17:47:34 { name_connect } comm=nginx dest=8091 tcontext=system_u:object_r:unreserved_port_t:s0
+12/12/2026 18:27:12 { name_connect } comm=nginx dest=8091 tcontext=system_u:object_r:http_port_t:s0
+```
+
+The label is right, but it is not enough. `name_connect` means that nginx connects to the port, as a proxy.
+nginx may listen on web ports (`name_bind`, which is why ports 80 and 443 work), but connecting to one is a
+separate permission, which a boolean turns on. `audit2why` on the second record lists the booleans that would
+allow it. In enforcing mode, `/app/` would have answered `502 Bad Gateway`. The fix is in step 2.
+
 On `db01`, the AVC records show PostgreSQL reading the two configuration files that Puppet writes in
 `/data/pgsql`. Puppet created them with the label the policy gives an unknown path, `default_t`:
 
@@ -687,6 +700,11 @@ through without a new record, until the next reboot or policy change. So the rec
 happened since the boot: start the jobs and open the pages that you want to check. And after a fix, the
 absence of new records proves nothing. Check the labels and rules instead, as in step 2 below.
 
+The other side of it: every `semanage` change reloads the policy, so an access that is still denied after a
+fix gives a new record soon after it. Read the records with their times (`ausearch -i` shows them), and
+compare them with the time of your fix. A record from after the fix means that the fix was not enough. That
+is how the second record for port 8091 above shows that the port label alone does not help.
+
 `ausearch` reads standard input when it does not run in a terminal, for example in
 `ssh web01 sudo ausearch ...` from a script. Add `-if /var/log/audit/audit.log` there.
 
@@ -701,7 +719,13 @@ absence of new records proves nothing. Check the labels and rules instead, as in
    sudo semanage fcontext -a -t httpd_sys_content_t '/data/www(/.*)?'
    sudo restorecon -Rv /data/www
    sudo semanage port -a -t http_port_t -p tcp 8091
+   sudo setsebool -P httpd_can_network_relay on
    ```
+
+   `httpd_can_network_relay` lets the web server connect to web and proxy ports, as a reverse proxy does.
+   `audit2why` also offers `httpd_can_network_connect`, which allows connections to any port on any host.
+   That is more than a proxy to one application needs: a web server that is taken over could then reach the
+   database, SSH and LDAP. `-P` keeps the setting after a reboot.
 
    On `db01`, where the files mirror the standard directory, an equivalence is the simplest rule:
 
@@ -730,12 +754,16 @@ absence of new records proves nothing. Check the labels and rules instead, as in
    ls -dZ /data/www /data/www/static /data/www/static/index.html
    sudo semanage fcontext -l -C
    sudo semanage port -l -C
+   sudo semanage boolean -l -C
    curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: www.example.com' http://localhost/static/index.html
    curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: www.example.com' http://localhost/app/
+   sudo ausearch -m AVC,USER_AVC -ts recent -i
    ```
 
-   All three paths have `httpd_sys_content_t`. `-C` lists only local rules, here `/data/www(/.*)?` and
-   `http_port_t tcp 8091`. Both pages answer `200`.
+   All three paths have `httpd_sys_content_t`. `-C` lists only local rules, here `/data/www(/.*)?`,
+   `http_port_t tcp 8091` and `httpd_can_network_relay (on , on)`: the current value and the value after a
+   reboot. Both pages answer `200`, but in permissive mode they would anyway. What counts is that
+   `ausearch -ts recent` (the last ten minutes) has no new record after the fix.
 
    Check the fixes on `db01`. `/data/pgsql` belongs to `postgres` with mode `drwx------`, so `ls` needs
    `sudo`; without it you get `Permission denied` from the Unix permissions, not from SELinux:
@@ -768,6 +796,10 @@ absence of new records proves nothing. Check the labels and rules instead, as in
    port -a -t http_port_t -r 's0' -p tcp 8091
    fcontext -a -f a -t httpd_sys_content_t -r 's0' '/data/www(/.*)?'
    ```
+
+   A boolean set with `setsebool -P` gives a line `boolean -m -1 httpd_can_network_relay`, and
+   `selsudo customizations` turns it into a `selinux::boolean`. (In the example environment the boolean was
+   added to Puppet directly, after the export, so the outputs below do not have it.)
 
    On `db01` the last line is `fcontext -a -e /var/lib/pgsql /data/pgsql`.
 
@@ -900,23 +932,35 @@ absence of new records proves nothing. Check the labels and rules instead, as in
    - Wait until r10k has deployed. In the example environment it checks every five minutes, so a run right
      after the push may still get the old code.
 
+   The same goes for `--noop` on a branch, with a twist: if the environment is not deployed yet, the agent
+   does not stop. It switches to `production` and runs that instead, and the result looks like any other run.
+   Only two lines in its output tell you (here as the agent logged them on `web01`):
+
+   ```text
+   Environment 'selinux_web_relay' not found on server, skipping initial pluginsync.
+   Local environment: 'selinux_web_relay' doesn't match server specified environment 'production', restarting agent run with environment 'production'
+   ```
+
+   If you see them, wait a few minutes and run again.
+
    The same `--evaltrace` check works on the run without `--noop`. On the Puppet server, the size of the
    catalog in the access log is a quick check too: on `db01` it went from 20 642 to 21 076 bytes when the new
    code arrived (`docker logs prodlab-puppet01 | grep catalog/db01` in the example environment).
 
-Steps 1 to 5 are done once per kind of server, not once per server.
+Items 1 to 5 of this step are done once per kind of server, not once per server.
 
 **Check.** On another server of the same kind, after its Puppet run:
 
 ```bash
 sudo semanage fcontext -l -C
 sudo semanage port -l -C
+sudo semanage boolean -l -C
 sudo restorecon -Rnv /data 2>/dev/null
 ```
 
-**Expected result.** The first two list the rules from the class (`-C`: only local rules). `restorecon -Rnv`
-lists nothing: every file has the label the rules give. No new AVC records come for the paths and ports you
-fixed.
+**Expected result.** The first three list the rules and booleans from the class (`-C`: only local ones).
+`restorecon -Rnv` lists nothing: every file has the label the rules give. Records for the paths and ports you
+fixed may still be in the log from before the fix, but none come with a later time.
 
 **Without selsudo.** The tool only translates. To write the class by hand, each fix in step 2 has one
 resource in `puppet-selinux`:
@@ -929,8 +973,152 @@ resource in `puppet-selinux`:
 | `semanage port -a -t TYPE -p tcp PORT` | `selinux::port { 'NAME': seltype => 'TYPE', protocol => 'tcp', port => PORT }` |
 | `setsebool -P NAME on` | `selinux::boolean { 'NAME': ensure => 'on' }` |
 
+On `web01` the boolean went at the end of `class profile::web`, after the other SELinux resources:
+
+```puppet
+# SELinux: nginx forwards /app/ to port 8091. The port label alone is not enough: httpd_t may
+# only connect to web ports when this boolean is on. It allows relaying to web and proxy ports,
+# not to any port (that would be httpd_can_network_connect).
+selinux::boolean { 'httpd_can_network_relay': }
+```
+
+`ensure => 'on'` and `persistent => true` (the same as `-P`) are the defaults. A `--noop` run on the server
+lists `Selboolean[httpd_can_network_relay]/value: value changed 'off' to 'on' (noop)`.
+
 ---
 
-## Next
+### Step 5: Switch to enforcing mode, one server at a time
 
-The next step switches the servers to enforcing mode, one at a time.
+**Why.** Until now SELinux has only logged. In enforcing mode it blocks what the policy does not allow, and a
+service that is taken over can do no more than its policy lets it. This step is short, and easy to undo.
+
+`puppet-selinux` switches the mode while the server runs: it sets `SELINUX=enforcing` in
+`/etc/selinux/config` (the mode at the next boot) and runs `setenforce` (the mode now). No reboot and no
+relabel are needed, since the files already have their labels from step 2. Booleans come after the mode
+switch in the module's own order, so a boolean that a service needs must be in place in an earlier run.
+Otherwise the service fails for a few seconds in the run that switches the mode.
+
+**Before you switch.** On the server, as in step 4, and read the records with their times:
+
+```bash
+sudo ausearch -m AVC,USER_AVC -ts boot -i | grep denied
+sudo restorecon -Rnv / 2>/dev/null
+```
+
+Every record must be explained: either from before a fix you made (check the time), or something you accept
+will be blocked. A record from after your last fix means that something is still missing. `restorecon` should
+list nothing, or only the files under `/run` from step 4. On `web01` this check found the boolean for port
+8091 that step 4 had missed.
+
+Also check when each service last started. A record only comes when a program does something, and a service
+that has run since before you fixed its labels has never started with the right ones:
+
+```bash
+systemctl show postgresql -p ActiveEnterTimestamp
+```
+
+On `db01` all 16 records came from one moment, when PostgreSQL started at boot and read `pg_hba.conf` and
+`postgresql.conf` while they still had `default_t`. The labels were fixed later, in step 4, but PostgreSQL had
+run without a break since then, so its start had never been tried with them. Restart such a service while the
+server is still permissive, and read the records again:
+
+```bash
+sudo systemctl restart postgresql
+sudo -u postgres psql -d appdb -Atc 'select current_database(), now()'
+sudo ausearch -m AVC,USER_AVC -ts recent -i     # <no matches>
+```
+
+If something is still missing, you get a record and the service keeps working. In enforcing mode you would
+find out at the next reboot, with a service that does not start.
+
+**Do this.** For one server, in the example `web01`. On `db01` the same Hiera line was the whole change: it
+needed no boolean and no port, only the file rule from step 4, which was already in place.
+
+1. In the server's Hiera file, `hiera/nodes/web01.example.com.yaml`, change the mode:
+
+   ```yaml
+   selinux::mode: enforcing
+   ```
+
+2. Push the change to a branch, and run it with `--noop` on the server. Puppet lists exactly two changes:
+
+   ```text
+   /Stage[main]/Selinux::Config/File_line[set-selinux-config-to-enforcing]/ensure: created (noop)
+   /Stage[main]/Selinux::Config/Exec[change-selinux-status-to-enforcing]/returns: executed successfully (noop)
+   ```
+
+3. **Keep a session open on the server** before the switch, and run `sudo -v` in it. SELinux checks new
+   actions, so an open session keeps working; if new logins should fail in enforcing mode, you can still undo
+   the change from there. Open it before you merge, not just before your own Puppet run: once r10k has
+   deployed production, the next scheduled run switches the mode, and it may come first.
+
+4. Merge and push. Check `git status -sb` and wait for r10k, as in step 4. Then, in the open session:
+
+   ```bash
+   sudo /opt/puppetlabs/bin/puppet agent -t
+   ```
+
+   The same two lines come, without `(noop)`. If no changes come, either the run was too early and got the old
+   catalog, or the switch is already made. `getenforce` tells which. On `db01` the run at 17:22 was too early,
+   and the scheduled run made the switch at 17:27:53, before the next manual run.
+
+**Check.** In the open session:
+
+```bash
+getenforce                                          # Enforcing
+grep '^SELINUX=' /etc/selinux/config                # SELINUX=enforcing
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: www.example.com' http://localhost/
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: www.example.com' http://localhost/static/index.html
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: www.example.com' http://localhost/app/
+sudo id
+logger "selinux enforcing test web01"
+sudo ausearch -m AVC,USER_AVC -ts recent -i
+```
+
+Then log in to the server again from a second terminal: a new login goes through sshd, SSSD and LDAP with
+SELinux enforcing.
+
+Check the server's own service the same way, and restart it once: the start is where a service reads its
+configuration and creates its files. On `db01`, instead of the three `curl` lines:
+
+```bash
+sudo -u postgres psql -d appdb -Atc 'select current_database(), now()'
+sudo systemctl restart postgresql
+systemctl is-active postgresql                      # active
+sudo -u postgres psql -d appdb -Atc 'select current_database(), now()'
+```
+
+**Expected result.** All three pages answer `200`: the file rule, the port and the boolean work. `sudo id`
+shows `uid=0(root)`. The `logger` line reaches the log server. `ausearch` answers `<no matches>`, and the new
+login works. The next scheduled Puppet run changes nothing.
+
+`sudo id` also shows `context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023`. That is how the
+targeted policy is made: `semanage login -l` maps every login (`__default__`) and `root` to `unconfined_u`.
+SELinux now confines the services, not the people who administer the server. Part 3 changes that.
+
+**Reboot once.** The switch was made while the server ran. A reboot shows that it also starts in enforcing
+mode, with every service and the boolean in place:
+
+```bash
+sudo systemctl reboot
+```
+
+Log in again after a minute, and run the checks above with `-ts boot` instead of `-ts recent`, plus
+`getsebool httpd_can_network_relay` (`on`) and `systemctl --failed` (`0 loaded units listed`). On `web01` the
+server was up in about a minute, with no records and no failed services. On `db01` PostgreSQL started by itself
+8 seconds after boot, as `postgresql_t` and before any Puppet run: at boot, what counts is the labels on disk
+and the equivalence rule in the local policy. There were no records, and `restorecon -Rn /` listed nothing.
+
+**If something breaks.** In the open session:
+
+```bash
+sudo setenforce 0
+sudo /opt/puppetlabs/bin/puppet agent --disable "SELinux enforcing rollback"
+```
+
+`setenforce 0` switches to permissive at once, without a reboot. Puppet would switch back at its next run, so
+`--disable` stops the agent until you have reverted the line in Hiera, merged it, and run
+`puppet agent --enable`. Then find the cause in the records, fix it as in step 4, and try again.
+
+Take the next server when the first has run in enforcing mode for a while, ideally with the same jobs that
+you waited for in step 3.
