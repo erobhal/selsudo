@@ -1,8 +1,8 @@
 # Implementation guide: central logging, SELinux and selsudo
 
-Draft, 2026-12-10. Part 1 (central logging) and part 2 (SELinux) steps 1–3 are tested, on Rocky 9
-(`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 4 is written and not yet tested, and it uses a command that is not in a
-release yet. Part 3 (selsudo) follows.
+Draft, 2026-12-13. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
+(`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 4 uses a command that is not in a release yet. Part 3
+(selsudo) follows.
 
 ## About this guide
 
@@ -602,10 +602,12 @@ that the access is correct and no label, port or boolean covers it.
 
 Step 4 shows what else the policy would block on this server. With the default settings of the operating
 system and the services, expect few records or none. On `web01` in the example environment (nginx, SSSD,
-rsyslog over TLS, audit forwarding), the test file was the only cause: `2 comm="nginx"`. On `db01` (Rocky 10,
-PostgreSQL 16 listening on all addresses) and `admin01` (Docker Engine without containers, running as
-`container_runtime_t`) there were none: `ausearch` answers `<no matches>`. Software installed outside the
-standard paths, and containers, are more likely to give records than the operating system's own services. Each record you find has one of a few causes: a file
+rsyslog over TLS, audit forwarding), the test file was the only cause: `2 comm="nginx"`. On `admin01` (Docker
+Engine without containers, running as `container_runtime_t`) there were none: `ausearch` answers
+`<no matches>`. On `db01` (Rocky 10, PostgreSQL 16 listening on all addresses) there were none either while
+PostgreSQL kept its data in the standard `/var/lib/pgsql`. Once its data directory moved to `/data/pgsql`,
+`postgres` got records for its configuration files there, see step 4. Software installed outside the standard
+paths, and containers, are more likely to give records than the operating system's own services. Each record you find has one of a few causes: a file
 with the wrong label (fixed with `restorecon`, or a file context rule if the path is not a standard one), a
 service that uses a port that the policy does not know, a setting that a boolean turns on, or something that
 needs its own policy module. Write them down. Step 4 goes through them and fixes them through Puppet.
@@ -625,8 +627,9 @@ kind, then put the fixes in Puppet, so that every server of that kind gets them,
 `selsudo customizations` turns the fixes into Puppet code.
 
 > **Not released yet.** `selsudo customizations` is on the branch
-> [`customizations`](https://github.com/erobhal/selsudo/tree/customizations), not in a release. Without it,
-> write the Puppet class by hand, see *Without selsudo* at the end of this step.
+> [`customizations`](https://github.com/erobhal/selsudo/tree/customizations), not in a release. Step 4 below
+> shows how to run it from there. Without it, write the Puppet class by hand, see *Without selsudo* at the end
+> of this step.
 
 In the example environment, `web01` serves static files from `/data/www` and forwards `/app/` to an
 application on port 8091, and `db01` keeps its PostgreSQL data in `/data/pgsql`.
@@ -640,12 +643,52 @@ application on port 8091, and `db01` keeps its PostgreSQL data in `/data/pgsql`.
 | Unconfined services | `ps -eZ \| grep unconfined_service_t` | Programs SELinux does not confine at all, so they never give AVC records |
 
 On `web01`, the AVC records show nginx reading `/data/www` (`default_t`) and connecting to port 8091
-(`unreserved_port_t`). On `db01` there are none, but `restorecon -Rnv` lists 1301 files under `/data/pgsql`:
-`puppetlabs-postgresql` labelled the directory `postgresql_db_t` itself, without a rule. And the application
-on `web01` runs as `unconfined_service_t`.
+(`unreserved_port_t`):
 
-An unconfined service is a choice, not an error: most software from outside the operating system runs that
-way. Write it down. Confining it needs a policy module of its own, which is a project of its own.
+```text
+{ open } comm=nginx path=/data/www/static/index.html tcontext=system_u:object_r:default_t:s0
+{ read } comm=nginx name=index.html tcontext=system_u:object_r:default_t:s0
+{ getattr } comm=nginx path=/data/www/static/index.html tcontext=system_u:object_r:default_t:s0
+{ name_connect } comm=nginx dest=8091 tcontext=system_u:object_r:unreserved_port_t:s0
+```
+
+(The lines are shortened. To get the same short form:
+`sudo ausearch -m AVC,USER_AVC -ts boot -i | grep denied | grep -o -E '\{ [a-z_ ]+\}|comm=[^ ]+|(path|name|dest)=[^ ]+|tcontext=[^ ]+' | paste -sd' ' | sed 's/{ /\n{ /g'`.)
+
+On `db01`, the AVC records show PostgreSQL reading the two configuration files that Puppet writes in
+`/data/pgsql`. Puppet created them with the label the policy gives an unknown path, `default_t`:
+
+```text
+{ getattr } comm=postgres path=/data/pgsql/postgresql.conf tcontext=system_u:object_r:default_t:s0
+{ open } comm=postgres path=/data/pgsql/postgresql.conf tcontext=system_u:object_r:default_t:s0
+{ read } comm=postgres name=postgresql.conf tcontext=system_u:object_r:default_t:s0
+{ getattr } comm=postgres path=/data/pgsql/pg_hba.conf tcontext=system_u:object_r:default_t:s0
+{ open } comm=postgres path=/data/pgsql/pg_hba.conf tcontext=system_u:object_r:default_t:s0
+{ read } comm=postgres name=pg_hba.conf tcontext=system_u:object_r:default_t:s0
+```
+
+`restorecon -Rnv` on `db01` lists 1301 lines: 1300 files under `/data/pgsql` that would go from
+`postgresql_db_t` to `default_t`, and one under `/run`. `puppetlabs-postgresql` labelled the data files
+`postgresql_db_t` itself, without a rule, so the next relabel would reset them, and in enforcing mode
+PostgreSQL could then not read its own data. And two services on `web01` run as `unconfined_service_t`: the
+application (`python3`) and the Puppet agent (`puppet`). On `db01` only the Puppet agent does.
+
+Some results are expected on every server and need no fix:
+
+- `restorecon -Rnv` lists a few files under `/run`, such as `/run/NetworkManager/no-stub-resolv.conf` and
+  `/run/systemd/generator.late/...`. They are created at every boot, so a rule would not help.
+  `selsudo customizations` leaves out `/run`, `/dev`, `/tmp` and `/var/tmp`.
+- The Puppet agent runs as `unconfined_service_t`. It has to: it manages the whole server.
+- An unconfined service is a choice, not an error: most software from outside the operating system runs that
+  way. Write it down. Confining it needs a policy module of its own, which is a project of its own.
+
+**An AVC record comes once.** In permissive mode, SELinux logs a denied access and then lets the same access
+through without a new record, until the next reboot or policy change. So the records only show what has
+happened since the boot: start the jobs and open the pages that you want to check. And after a fix, the
+absence of new records proves nothing. Check the labels and rules instead, as in step 2 below.
+
+`ausearch` reads standard input when it does not run in a terminal, for example in
+`ssh web01 sudo ausearch ...` from a script. Add `-if /var/log/audit/audit.log` there.
 
 **Do this.** For each kind of server, in the example first `web01`:
 
@@ -678,6 +721,39 @@ way. Write it down. Confining it needs a policy module of its own, which is a pr
    To find the type, look at what the standard path has: `ls -dZ /var/www` gives `httpd_sys_content_t`,
    `semanage port -l | grep http_port_t` lists the web ports.
 
+   `semanage fcontext` only changes the rule; `restorecon` gives the existing files the label of the rule.
+   Both are needed: a label set without a rule (with `chcon`, or by a tool) is reset by the next relabel.
+
+   Check the fixes on `web01`:
+
+   ```bash
+   ls -dZ /data/www /data/www/static /data/www/static/index.html
+   sudo semanage fcontext -l -C
+   sudo semanage port -l -C
+   curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: www.example.com' http://localhost/static/index.html
+   curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: www.example.com' http://localhost/app/
+   ```
+
+   All three paths have `httpd_sys_content_t`. `-C` lists only local rules, here `/data/www(/.*)?` and
+   `http_port_t tcp 8091`. Both pages answer `200`.
+
+   Check the fixes on `db01`. `/data/pgsql` belongs to `postgres` with mode `drwx------`, so `ls` needs
+   `sudo`; without it you get `Permission denied` from the Unix permissions, not from SELinux:
+
+   ```bash
+   sudo ls -dZ /data/pgsql /data/pgsql/postgresql.conf /data/pgsql/pg_hba.conf /data/pgsql/log
+   sudo ls -Z /data/pgsql/log
+   sudo semanage fcontext -l -C
+   sudo restorecon -Rnv /data 2>/dev/null
+   sudo -u postgres psql -c '\l'
+   ```
+
+   The directory and the configuration files have `postgresql_db_t`, the log files `postgresql_log_t`
+   (before the fix they had `postgresql_db_t`): the equivalence gives `/data/pgsql` every rule of
+   `/var/lib/pgsql`, also the one for its log directory. `-C` lists `/data/pgsql = /var/lib/pgsql`.
+   `restorecon -Rnv /data` lists nothing, and `restorecon -Rnv /` has gone from 1301 lines to the one under
+   `/run`. `psql` lists the databases.
+
 3. **Save what the reference server has now**, in two files. Both commands only read:
 
    ```bash
@@ -685,25 +761,50 @@ way. Write it down. Confining it needs a policy module of its own, which is a pr
    sudo restorecon -Rnv / > ~/restorecon.txt 2>/dev/null
    ```
 
-   `semanage export` lists the rules you added in step 2. `restorecon -Rnv` lists labels that still have no
-   rule. After step 2 it should list nothing that matters, but if a tool labels files without a rule after you
-   checked, it shows up here.
+   `semanage export` lists the rules you added in step 2, after a line `... -D` for each kind of rule (these
+   lines make `semanage import` remove all local rules first). On `web01` the last two lines are:
 
-4. **Copy the files to the administration host**, where selsudo is installed (part 3 installs it; if you do
-   this step first, install selsudo there now). On `admin01`:
+   ```text
+   port -a -t http_port_t -r 's0' -p tcp 8091
+   fcontext -a -f a -t httpd_sys_content_t -r 's0' '/data/www(/.*)?'
+   ```
+
+   On `db01` the last line is `fcontext -a -e /var/lib/pgsql /data/pgsql`.
+
+   `restorecon -Rnv` lists labels that still have no rule. After step 2 it should list nothing that matters (on
+   `web01`, only the `/run` lines), but if a tool labels files without a rule after you checked, it shows up
+   here.
+
+   `sudo` applies to the command only; the file is written by you, in your home directory, so that you can
+   copy it in the next step.
+
+4. **Copy the files to the administration host.** On `admin01`:
 
    ```bash
    scp web01:semanage.txt web01:restorecon.txt .
    ```
 
-5. **Turn them into Puppet code**, on the administration host:
+   For the next kind of server, give the copies the server's name, so they do not overwrite the first ones:
 
    ```bash
-   selsudo customizations --semanage semanage.txt --restorecon restorecon.txt \
+   scp db01:semanage.txt db01-semanage.txt
+   scp db01:restorecon.txt db01-restorecon.txt
+   ```
+
+5. **Turn them into Puppet code**, on the administration host. Part 3 installs selsudo there. Until then, run
+   the command from a downloaded copy, without installing anything: it needs Python 3.9 or later (part of Rocky
+   9 and 10) and no git.
+
+   ```bash
+   curl -sSL https://github.com/erobhal/selsudo/archive/refs/heads/customizations.tar.gz | tar xz
+   PYTHONPATH=selsudo-customizations/src python3 -m selsudo customizations \
+       --semanage semanage.txt --restorecon restorecon.txt \
        --class profile::web_selinux -o web_selinux.pp
    ```
 
-   The file holds a Puppet class for `puppet-selinux`, here:
+   With selsudo installed, the command is `selsudo customizations` with the same options.
+
+   The file holds a Puppet class for `puppet-selinux`, here (without the comment at the top):
 
    ```puppet
    class profile::web_selinux {
@@ -728,10 +829,80 @@ way. Write it down. Confining it needs a policy module of its own, which is a pr
    Lines it does not convert are listed at the end, with the reason. A tree that `restorecon -Rnv` found is
    marked `# Proposed`, with the label it has now: check that this label is right before you use it.
 
+   For `db01`, with `--semanage db01-semanage.txt --restorecon db01-restorecon.txt --class profile::db_selinux
+   -o db_selinux.pp`, the class has the equivalence and no `# Proposed` entries, since step 2 left nothing
+   without a rule:
+
+   ```puppet
+   class profile::db_selinux {
+
+     selinux::fcontext::equivalence { '/data/pgsql':
+       target => '/var/lib/pgsql',
+     }
+
+     # Give existing files the label of the new rules. Runs only when a rule changes.
+     selinux::exec_restorecon { '/data/pgsql':
+       subscribe => Selinux::Fcontext::Equivalence['/data/pgsql'],
+     }
+   }
+   ```
+
 6. **Put the resources in the control repository**, in the profile that creates the path or opens the port,
-   in the example `modules/profile/manifests/web.pp`. Then as usual: push to a branch, `--noop` on a server of
-   that kind that is not the reference server, review, merge. Every server with the profile gets the rules
-   at its next Puppet run.
+   in the example at the end of `class profile::web` in `modules/profile/manifests/web.pp`. You only need the
+   resources, not the `class` line around them. Then as usual: push to a branch, `--noop` on a server of that
+   kind that is not the reference server, review, merge. Every server with the profile gets the rules at its
+   next Puppet run.
+
+   **Add the order the tool cannot know.** When a service reads the files when it starts, the rule must come
+   before the class that installs and starts the service. Otherwise, on a new server, the service creates its
+   files before the rule exists, they get `default_t`, and in enforcing mode the service cannot read them and
+   does not start in that run. Puppet does not follow the order in the file unless you tell it to. In the
+   example, at the end of `class profile::db` in `modules/profile/manifests/db.pp`:
+
+   ```puppet
+   selinux::fcontext::equivalence { '/data/pgsql':
+     target => '/var/lib/pgsql',
+     before => Class['postgresql::server'],
+   }
+
+   selinux::exec_restorecon { '/data/pgsql':
+     subscribe => Selinux::Fcontext::Equivalence['/data/pgsql'],
+   }
+   ```
+
+   `before` makes Puppet create the rule before anything in `postgresql::server`, also the data directory.
+   `subscribe` both orders `restorecon` after the rule and runs it only when the rule changes. The same
+   thinking applies when Puppet creates the files itself, as `profile::web` does with `/data/www`: a `before`
+   on the resources that create them makes a new server get the right labels in its first run.
+
+   On another server of that kind, `--noop` lists the new rules, ports and the `restorecon`. On the reference
+   server it lists **nothing**: the rules are already there. That is the right result, but it looks the same
+   as a run that did not get the new code, for example because the branch is not deployed yet, or because
+   the change was committed on another branch. Before you trust it, check that the resources were evaluated:
+
+   ```bash
+   sudo /opt/puppetlabs/bin/puppet agent -t --noop --environment selinux_web --evaltrace \
+       | grep -E 'Selinux::(Fcontext|Port|Exec_restorecon)'
+   ```
+
+   `--evaltrace` prints lines for every resource that Puppet evaluates, among them "Starting to evaluate the
+   resource". No lines means that the catalog did not have them. On `db01` the report of this run has
+   `Starting to evaluate the resource (147 of 378)` for `Selinux::Fcontext::Equivalence[/data/pgsql]`, and
+   the equivalence comes before `File[/data/pgsql]` from `postgresql::server`: the `before` works. The Puppet
+   server caches environments: if r10k deploys without clearing the cache (`environment_timeout`), the server
+   keeps using the old code. In the example environment, r10k clears it after every deployment.
+
+   **After the merge, the same trap again.** The first real Puppet run on the reference server is also
+   silent, and it is just as silent when the new code has not reached the Puppet server. Before you run it:
+
+   - `git status -sb` on the production branch shows no `[ahead 1]`. `git merge` only changes your own copy;
+     r10k reads the repository, so nothing happens until `git push`.
+   - Wait until r10k has deployed. In the example environment it checks every five minutes, so a run right
+     after the push may still get the old code.
+
+   The same `--evaltrace` check works on the run without `--noop`. On the Puppet server, the size of the
+   catalog in the access log is a quick check too: on `db01` it went from 20 642 to 21 076 bytes when the new
+   code arrived (`docker logs prodlab-puppet01 | grep catalog/db01` in the example environment).
 
 Steps 1 to 5 are done once per kind of server, not once per server.
 
