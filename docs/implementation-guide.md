@@ -3,7 +3,7 @@
 Draft, 2026-12-14. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
 (`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 5 (enforcing mode) is tested on all three, and step 6
 (containers) on `admin01`. Part 2 step 4
-uses a command that is not in a release yet. Part 3 (selsudo) follows.
+uses a command that is not in a release yet. Part 3 (selsudo) is being written: steps 1–6 are tested on `admin01`, steps 7–9 on `web01`: the webadmins role replaces their sudo rule. Tested with selsudo 0.8.2.
 
 ## About this guide
 
@@ -1283,3 +1283,840 @@ device, such as `/dev/kvm`, may need the boolean `container_use_devices`; that i
 
 After this step the services and the containers on `admin01` are confined. The people who log in, Puppet, and
 whoever runs Docker are not. Part 3 changes that for the people.
+
+---
+
+## Part 3: selsudo
+
+After part 2, SELinux limits the services, but not the people. An administrator who runs `sudo id` gets
+`unconfined_u:unconfined_r:unconfined_t`, and the sudo rules are the only limit. Several of the example rules
+give more than they seem to:
+
+| Rule | What it really gives |
+|---|---|
+| webadmins: `vim /etc/nginx/*` | `:!sh` in vim starts a root shell |
+| operators: `systemctl restart *` | Restarts any service, sshd and auditd included |
+| auditors: `less /var/log/*` | `!sh` in less starts a root shell, and `/var/log/../../etc/shadow` matches the pattern |
+
+selsudo replaces such rules with roles. A role is a short file: which group, which files and services it
+manages, and what is always kept from it. selsudo writes an SELinux policy and a sudo rule from it, so that
+`sudo` runs the role's commands in an SELinux domain that may only touch what the role file names. A shell
+started from vim is then still in that domain.
+
+**How it fits together.**
+
+```text
+role file (YAML) ──► selsudo generate ──► review ──► control repository ──► Puppet ──► servers
+                     build container on admin01      (Puppet administrator)   (selsudo module)
+```
+
+- **Generate** runs on `admin01`, in a build container per operating system release, because the policy must be
+  built against the same SELinux policy as the servers. The example needs two: `el9` for `web01` and
+  `admin01`, and `el10` for `db01`.
+- **Review**: the role files and the generated files are kept in a repository of their own and reviewed there.
+  The Puppet administrator then copies the generated files to the control repository. selsudo never pushes to
+  it.
+- **Deploy**: a Puppet module that comes with selsudo puts the files in place with ordinary Puppet resources.
+  Nothing of selsudo runs on the servers, and what is deployed keeps working without it.
+
+The build container gets the role files as a stream on its standard input, with no network, and sends the
+result back the same way. It mounts no host directory, so the container labels from part 2 step 6 need no
+`:z` or `:Z` here.
+
+**Who may run Docker.** Running `sudo docker` on `admin01` is the same as being root there: a container can be
+started with `--security-opt label=disable` and the host's `/` mounted. Only the people who already have full
+root (in the example, `sysadmins`) should generate roles. Do not give `docker` to a role.
+
+### Step 1: Install git on admin01 and fetch selsudo
+
+**Why.** The role files will live in a git repository, and selsudo itself is fetched with git. `admin01` has no
+git yet. Fetch a tagged release of selsudo, not the newest commit, so that you know which version built the
+roles and can update on purpose.
+
+**Do this.** In the control repository, add git to the packages of `admin01` only, in
+`hiera/nodes/admin01.example.com.yaml`:
+
+```yaml
+profile::base::packages:
+  - git
+```
+
+`profile::base::packages` is merged with `unique` (`lookup_options` in `common.yaml`), so this list is added to
+the packages in `common.yaml`; it does not replace them. No Puppet code changes.
+
+Push to a branch and run it with `--noop` on `admin01`. Puppet lists one change:
+
+```text
+/Stage[main]/Profile::Base/Package[git]/ensure: created (noop)
+```
+
+The two `Would have triggered 'refresh'` lines after it are normal: they are Puppet's count of changes per
+class, not restarts.
+
+Merge, push and wait for r10k as before, then check whether the scheduled run has already installed it
+(`rpm -q git`); otherwise run `sudo /opt/puppetlabs/bin/puppet agent -t`.
+
+Then, as yourself on `admin01`, fetch selsudo:
+
+```bash
+git clone --branch v0.8.2 https://github.com/erobhal/selsudo.git ~/selsudo
+```
+
+git says that you are in a "detached HEAD" state. That is expected: you have a tag, not a branch.
+
+**Check.**
+
+```bash
+rpm -q git                                # git-2.x
+git -C ~/selsudo describe --tags          # v0.8.2
+ls ~/selsudo/build/Dockerfile             # the recipe for the build containers
+```
+
+### Step 2: Build the build containers
+
+**Why.** `selsudo generate` builds and checks the policy with the target's own `selinux-policy-devel`. The
+build container is a Rocky image with those packages; nothing is installed on `admin01` itself. One image per
+release: a policy built for Rocky 9 is not installed on Rocky 10, or the other way round.
+
+**Do this.** On `admin01`:
+
+```bash
+cd ~/selsudo
+sudo docker build --build-arg EL=9  -t selsudo-build-el9  - < build/Dockerfile
+sudo docker build --build-arg EL=10 -t selsudo-build-el10 - < build/Dockerfile
+```
+
+| Part | What it does |
+|---|---|
+| `--build-arg EL=9` | Which Rocky release to start from |
+| `-t selsudo-build-el9` | The image's name. selsudo's own tools look for this name |
+| `- < build/Dockerfile` | Sends only the recipe, without the rest of the directory |
+
+Each build fetches a Rocky image and the policy packages from the internet, and takes a few minutes.
+
+**Check.** The images exist, run as `container_t`, and have the same policy version as the servers:
+
+```bash
+sudo docker images 'selsudo-build-*'
+sudo docker run --rm --network none selsudo-build-el9  cat /proc/self/attr/current
+sudo docker run --rm --network none selsudo-build-el9  rpm -q selinux-policy-devel
+sudo docker run --rm --network none selsudo-build-el10 rpm -q selinux-policy-devel
+```
+
+Compare the versions with `rpm -q selinux-policy-targeted` on `web01` (Rocky 9) and `db01` (Rocky 10). They
+should be the same. If a server is newer, rebuild the image (below) before you generate roles for it.
+
+**Expected result.** Two images, `container_t:s0:cNNN,cNNN` from the first `run`, and a version of
+`selinux-policy-devel` per image. In the lab each build took about a minute, the images are about 420 MB each,
+and the versions were the servers' own:
+
+```text
+selinux-policy-devel-38.1.86-1.el9.noarch            # web01, admin01: selinux-policy-targeted-38.1.86-1.el9
+selinux-policy-devel-42.1.27-2.el10_3.2.noarch       # db01: selinux-policy-targeted-42.1.27-2.el10_3.2
+```
+
+**Keep them up to date.** When the servers get a new SELinux policy with an update, build the images again with
+fresh packages, then generate the roles again:
+
+```bash
+sudo docker build --pull --no-cache --build-arg EL=9 -t selsudo-build-el9 - < build/Dockerfile
+```
+
+### Step 3: Try it with the example role file
+
+**Why.** Before you write a role of your own, check that the whole chain on `admin01` works: the role file
+goes into the build container, selsudo builds the policy, and the result comes back. selsudo comes with an
+example, `examples/myapp.yaml`, with two roles for an application that does not exist on your servers. Nothing
+is installed anywhere in this step.
+
+**Do this.** On `admin01`, as yourself:
+
+```bash
+cd ~/selsudo
+SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el9  "selsudo generate examples/myapp.yaml"
+SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el10 "selsudo generate examples/myapp.yaml"
+```
+
+| Part | What it does |
+|---|---|
+| `SELSUDO_DOCKER="sudo docker"` | The tool runs docker through sudo, because you are not in the docker group. Only docker runs as root |
+| `OUT=out` | Copy the result back to the directory `out` |
+| `tools/remote.sh el9` | Start a build container from `selsudo-build-el9`, with no network, and send it the files |
+| `"selsudo generate examples/myapp.yaml"` | What runs in the container |
+
+sudo asks for your password the first time.
+
+**Expected result.** Each run ends like this (shortened):
+
+```text
+WARNING roles/appadmin: no commands list, so its sudoers rule allows ALL commands and only the SELinux domain limits it; ...
+WARNING roles/applog: no commands list, so its sudoers rule allows ALL commands and only the SELinux domain limits it; ...
+NOTE  /etc/myapp: relabeled from etc_t to selsudo_etc_myapp_t. ...
+NOTE  /var/log/myapp: relabeled from var_log_t to selsudo_var_log_myapp_t. ...
+NOTE  myapp.service: gets the unit type selsudo_myapp_unit_t
+wrote out/el9
+```
+
+The warnings are expected: the example leaves out the list of commands on purpose. A real role file has one
+(step 4).
+
+**Check.**
+
+```bash
+ls -l out                              # el9 and el10, owned by you, not by root
+ls out/el9/policy out/el10/policy      # selsudo_login.pp, selsudo_myapp.pp and three .cil files, and more
+```
+
+In the lab each run took well under a minute, `out/` and everything in it belonged to the person who ran the
+tool, and the sudo log (`/var/log/secure`) showed one `docker run --rm -i --network none selsudo-build-el9 ...` per
+run. There were no AVC records.
+
+What the files are, and which of them Puppet uses, is the subject of the next steps. Remove the test result
+when you are done with it: `rm -rf ~/selsudo/out`.
+
+### Step 4: Create the role repository
+
+**Why.** A role decides what a group may do as root, so it is reviewed like any other change before it reaches the
+servers. The role files, and the files selsudo generates from them, are kept in a git repository of their own,
+and every change to it goes through a review: a pull request, a merge request or a change in Gerrit, whatever
+your organisation uses. The reviewer sees both the role file and what it became. Only what has been approved
+there is copied to the control repository.
+
+The files are generated on `admin01`, so `admin01` needs to push to this repository. It gets a key that can
+write to this one repository and nothing else.
+
+In the example the repository is `example-org/prodlab-selsudo` on GitHub (`example-org` stands for your own account or organization), and a pull request is the review. With
+Gerrit or GitLab the steps are the same in principle: a key or an account for `admin01` that may push changes
+for review, but not approve them.
+
+**What the key means.** Whoever can read the key on `admin01` can push to the role repository: the person who
+owns it, and anyone with root on `admin01`. That is the same group of people who can already run the build
+containers (part 3, introduction). A push only proposes a change. It reaches the servers when someone approves
+it and the Puppet administrator copies it to the control repository. Protect the main branch so that it only
+changes through a review, if your git service lets you. If it doesn't, the review is a rule you agree on, not
+something the service enforces.
+
+**Do this.**
+
+1. Create an empty private repository, `prodlab-selsudo`, without a README, `.gitignore` or licence. Note its
+   SSH address, `git@github.com:example-org/prodlab-selsudo.git`.
+
+2. On `admin01`, as yourself, make a key for this repository only:
+
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/prodlab-selsudo -C "alice@admin01 prodlab-selsudo"
+   ```
+
+   A passphrase protects the key if the file is copied, but you have to type it at every push. Without one, the
+   file's permissions (`0600`, only you) are the protection, and root can still read it.
+
+3. Tell ssh to use that key for this repository, and only that key:
+
+   ```bash
+   cat >> ~/.ssh/config <<'EOF'
+   Host github-selsudo
+       HostName github.com
+       User git
+       IdentityFile ~/.ssh/prodlab-selsudo
+       IdentitiesOnly yes
+   EOF
+   chmod 600 ~/.ssh/config
+   ```
+
+   `github-selsudo` is a name for this setup, not a real host. Other GitHub repositories you use are not
+   affected.
+
+4. Add the public key to the repository: *Settings → Deploy keys → Add deploy key*. Title `admin01 alice`, the
+   contents of `~/.ssh/prodlab-selsudo.pub` as the key, and tick **Allow write access**.
+
+   ```bash
+   cat ~/.ssh/prodlab-selsudo.pub
+   ```
+
+   A deploy key belongs to one repository. It cannot reach your other repositories, and it does not belong to
+   a person's account.
+
+5. Check the connection:
+
+   ```bash
+   ssh -T github-selsudo
+   ```
+
+   The first time, ssh shows GitHub's host key and asks whether to trust it. Compare the fingerprint with the
+   one GitHub publishes ("GitHub's SSH key fingerprints" in GitHub's documentation). For the ED25519 key it is
+   `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`. Answer `yes` only if they match.
+
+   If the connection times out, outgoing port 22 is blocked. GitHub also answers SSH on port 443: add
+   `HostName ssh.github.com` and `Port 443` to the `Host github-selsudo` block instead of `HostName github.com`.
+
+6. Clone it, and set the name and address your commits will carry:
+
+   ```bash
+   git clone github-selsudo:example-org/prodlab-selsudo.git ~/prodlab-selsudo
+   cd ~/prodlab-selsudo
+   git config user.name  "Alice Adams"
+   git config user.email "alice@example.com"
+   ```
+
+   git warns that you have cloned an empty repository. That is expected.
+
+7. Make the first commit: a short README and a `.gitignore` that keeps selsudo's temporary build files out.
+
+   ```bash
+   mkdir roles
+   cat > README.md <<'EOF'
+   # prodlab-selsudo
+
+   selsudo role files (`roles/`) and what selsudo generates from them (`out/`).
+   Every change is reviewed in a pull request before it is merged. The Puppet administrator
+   copies `out/` from the main branch to the control repository.
+   EOF
+   printf '%s\n' 'tmp/' > .gitignore
+   git add README.md .gitignore
+   git commit -m "Start the role repository"
+   git push -u origin HEAD:main
+   ```
+
+   This first commit goes straight to `main`: there is nothing to review yet. Every later change goes on a
+   branch of its own.
+
+8. Protect `main`: *Settings → Branches* (or *Rules → Rulesets*), require a pull request before merging, and
+   do not allow bypass. On GitHub's free plan this is not offered for private repositories ("Upgrade to
+   GitHub Pro or make this repository public"). Then leave it, and treat "only through a pull request" as the
+   rule.
+
+**Check.**
+
+```bash
+git -C ~/prodlab-selsudo log --oneline origin/main     # one commit: Start the role repository
+ls -l ~/.ssh/prodlab-selsudo                          # -rw------- and owned by you
+```
+
+On GitHub, the repository shows the README, and *Settings → Deploy keys* shows `admin01 alice` with write
+access, used a moment ago.
+
+### Step 5: Write the first role: webadmins
+
+**Why.** The webadmins' sudo rule today is:
+
+```text
+%webadmins WEBSERVERS=(root) NGINX, /usr/bin/vim /etc/nginx/*, /usr/bin/tail -f /var/log/nginx/*
+```
+
+It is meant to let them run nginx, edit its configuration and follow its logs. In practice `:!sh` in vim gives a
+root shell, and `*` in sudoers also matches `/`, so `tail -f /var/log/nginx/../../../etc/shadow` is allowed too.
+The role below gives the same commands, but they run in an SELinux domain that may only touch nginx's
+configuration, its logs and its service. A shell started from vim stays in that domain.
+
+**Do this.** On `admin01`, as yourself.
+
+1. Start a branch in the role repository and write the role file:
+
+   ```bash
+   cd ~/prodlab-selsudo
+   git switch -c webadmins
+   cat > roles/web.yaml <<'EOF'
+   # nginx on the web servers. Replaces the sudo rule for %webadmins.
+   name: web
+   roles:
+     webadmin:
+       group: webadmins
+       description: Runs nginx, edits its configuration, reads its logs
+       files:
+         - {path: "/etc/nginx(/.*)?", access: manage}
+         - {path: "/var/log/nginx(/.*)?", access: read}
+       services:
+         - {unit: nginx.service, allow: [start, stop, reload, status]}
+       commands:
+         - /usr/bin/vim /etc/nginx/*
+         - /usr/bin/tail -f /var/log/nginx/*
+   EOF
+   ```
+
+   | Line | What it means |
+   |---|---|
+   | `name: web` | The policy module is called `selsudo_web`. One role file can hold several roles |
+   | `webadmin:` | The role: SELinux role `webadmin_r`, domain `webadmin_t`, SELinux user `webadmin_u` |
+   | `group: webadmins` | The LDAP group whose members get the role |
+   | `files` | `manage`: read, create, change and delete. `read`: only read |
+   | `services` | `systemctl` for nginx. `restart` comes with `start` and `stop` |
+   | `commands` | The same commands as today's rule. The `systemctl` commands are added from `services` |
+
+2. Generate for both releases. `tools/remote.sh` sends the selsudo directory to the build container, so copy
+   the role files into it first:
+
+   ```bash
+   cd ~/selsudo
+   rm -rf out site-roles
+   cp -r ~/prodlab-selsudo/roles site-roles
+   SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el9 \
+       "selsudo generate --target el9 site-roles/web.yaml && selsudo lint --check out/el9/check site-roles/*.yaml"
+   SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el10 \
+       "selsudo generate --target el10 site-roles/web.yaml && selsudo lint --check out/el10/check --roles-list out/roles.list site-roles/*.yaml"
+   ```
+
+   | Part | What it does |
+   |---|---|
+   | `--target el9` | Refuses to build if the container is not el9: a check that the right image was used |
+   | `selsudo lint --check out/el9/check` | Checks all role files together: no group, role or relabeled path twice |
+   | `--roles-list out/roles.list` | Writes the list of role files that Puppet reads (`web present`) |
+
+3. Copy the result to the role repository, and push the branch:
+
+   ```bash
+   rm -rf ~/prodlab-selsudo/out
+   cp -r out ~/prodlab-selsudo/out
+   cd ~/prodlab-selsudo
+   git add -A
+   git status --short
+   git commit -m "webadmins: nginx role, replaces the sudo rule"
+   git push -u origin webadmins
+   ```
+
+   Nothing has reached a server: the branch waits for review (step 6).
+
+**Expected result.** Each `generate` ends with `wrote out/el9` or `wrote out/el10`, with no WARNING: the role
+has a list of commands. Everything the role names already has a type of its own, so nothing is relabeled on the
+servers, and the role gets those types wherever they are used:
+
+| Path | Type | What else has it |
+|---|---|---|
+| `/etc/nginx` | `httpd_config_t` | Apache's `/etc/httpd`, if it is installed |
+| `/var/log/nginx` | `httpd_log_t` | Apache's logs |
+| `nginx.service` | `httpd_unit_file_t` | `httpd.service` and the other web server units |
+
+In the lab the commit held 32 files (the role file, `roles.list`, and per release the policy, sudoers, contexts
+and check files). `out/<release>/policy/tmp/` is left out by `.gitignore`. The sudoers rule was the same for
+`el9` and `el10`. There were no AVC records on `admin01`.
+
+**Check.**
+
+```bash
+cat ~/prodlab-selsudo/out/roles.list                       # web present
+cat ~/prodlab-selsudo/out/el9/sudoers/selsudo_web          # the new sudo rule
+ls ~/prodlab-selsudo/out/el9/policy ~/prodlab-selsudo/out/el10/policy
+git -C ~/prodlab-selsudo log --oneline origin/webadmins    # your commit on top of the first one
+```
+
+The sudoers file has a `Cmnd_Alias` with the vim and tail commands and the `systemctl` commands for nginx, and a
+rule `%webadmins ALL=(root) ROLE=webadmin_r TYPE=webadmin_t ...`.
+
+### Step 6: Review the role and approve it
+
+**Why.** This is the moment the role is approved for the servers, and the pull request is the record of what was
+changed, when and why. Often the author approves it too; a second reviewer is a choice for your organisation,
+not something selsudo needs. Either way, the reviewer does not need to read SELinux policy fluently. A handful
+of questions, answered from the files in the pull request, are enough.
+
+**Do this.**
+
+1. Open a pull request from the branch: `https://github.com/example-org/prodlab-selsudo/pull/new/webadmins`.
+   Title `webadmins: nginx role, replaces the sudo rule`. In the description, say which sudo rule it replaces.
+
+2. Review it under *Files changed*. Go through these questions:
+
+   | Question | Where to look | In this pull request |
+   |---|---|---|
+   | Does the role give what was asked, and no more? | `roles/web.yaml` | nginx configuration (manage), nginx logs (read), the nginx service |
+   | Are the sudo commands the ones agreed? | `out/el9/sudoers/selsudo_web` | The old rule's commands, plus `nginx.service` spelled out |
+   | Was anything forced past selsudo's checks? | `"forced"` in `out/el9/check/selsudo_web.json` | `[]`: nothing |
+   | Will files change label on the servers? | `"relabel"` in the same file | `[]`: nothing is relabeled |
+   | What else shares the types the role gets? | `"labels"` in the same file, then `ls -Z` / `semanage fcontext -l` on a server | `httpd_config_t`, `httpd_log_t`, `httpd_unit_file_t`: Apache's files and units too, not installed here |
+   | Is the policy what the role file says? | `out/el9/policy/selsudo_web.te`, the `allow` and `*_pattern` lines near the end | `manage_*` on `httpd_config_t`, `read_*` on `httpd_log_t`, `start stop reload status` on `httpd_unit_file_t` |
+   | Are both releases built? | `out/el9/`, `out/el10/`, `out/roles.list` | Both, and `web present` |
+
+   The `.pp` files are compiled: GitHub shows "Binary file not shown". They are built from the `.te`, `.fc` and
+   `.if` files beside them, in the build container. To be sure they are, see *Optional: build it again* below.
+
+3. Approve and merge the pull request. With Gerrit, this is a +2 and submit.
+
+4. On `admin01`, bring your clone up to date and remove the branch:
+
+   ```bash
+   cd ~/prodlab-selsudo
+   git switch main
+   git pull
+   git branch -d webadmins
+   git push origin --delete webadmins
+   ```
+
+**Check.**
+
+```bash
+git -C ~/prodlab-selsudo log --oneline -3      # the merge on top, then your commit and the first one
+ls ~/prodlab-selsudo/out                       # el10  el9  roles.list
+```
+
+Nothing has reached a server yet. The main branch of the role repository now holds an approved role, and that is
+what the Puppet administrator copies in step 7.
+
+**Optional: build it again.** The review above trusts that the `.pp` files were built from the role file in the
+pull request. Usually that is enough: the author is a trusted administrator, and the review is about seeing what
+changes. If you want to be sure, for example for a full-root role or when someone else wrote it, build it again
+yourself before you approve.
+
+The build is reproducible: the same role file, selsudo version and SELinux policy version give the same files,
+byte for byte, on any host. In the lab, two builds in different containers and alice's build on `admin01` gave
+the same SHA-256 for `selsudo_web.pp`. So you do not have to read the binary files. Rebuild them, and let git
+tell you whether anything differs. On `admin01`, before the merge:
+
+```bash
+cd ~/prodlab-selsudo
+git fetch
+git switch webadmins
+cd ~/selsudo
+rm -rf out site-roles
+cp -r ~/prodlab-selsudo/roles site-roles
+SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el9 \
+    "selsudo generate --target el9 site-roles/web.yaml && selsudo lint --check out/el9/check site-roles/*.yaml"
+SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el10 \
+    "selsudo generate --target el10 site-roles/web.yaml && selsudo lint --check out/el10/check --roles-list out/roles.list site-roles/*.yaml"
+rm -rf ~/prodlab-selsudo/out
+cp -r out ~/prodlab-selsudo/out
+git -C ~/prodlab-selsudo status --short
+```
+
+No output from the last command means that every file in the pull request, the `.pp` files included, is exactly
+what the role file gives. A changed file means it is not: do not approve, and find out why. One innocent cause
+is a build image with another policy version than the author's; `rpm -q selinux-policy-devel` in the image
+(step 2) shows it.
+
+This check trusts the build images on `admin01`. Anyone with full root there could change them, but they could
+change much more than that.
+
+### Step 7: Bring the role into the control repository
+
+**Why.** The role is approved, but the servers only get what is in the control repository. The Puppet
+administrator copies the approved output there, together with selsudo's Puppet module and a few lines that say
+which server gets which role. selsudo itself never writes to the control repository.
+
+**Which servers get a role.** selsudo comes with `selsudo::site`, which puts every role file on every server.
+Most organisations do not want that: the web role belongs on the web servers. Here a small profile reads the
+role files of each server from Hiera instead, and a server without any gets nothing of selsudo.
+
+**Do this.** On your workstation, in the control repository, on a new branch:
+
+```bash
+cd ~/prodlab-control             # your clone of the control repository
+git switch production
+git pull
+git switch -c selsudo-web
+```
+
+1. **selsudo's Puppet module.** It lies in `puppet/selsudo` in selsudo's repository. r10k cannot install a
+   module from a subdirectory, so copy it in from the release you use, and list it as local in the
+   `Puppetfile` (r10k removes anything in `modules/` that the `Puppetfile` does not list):
+
+   ```bash
+   git clone --quiet --depth 1 --branch v0.8.2 https://github.com/erobhal/selsudo.git /tmp/selsudo-v0.8.2
+   cp -r /tmp/selsudo-v0.8.2/puppet/selsudo modules/selsudo
+   rm -rf /tmp/selsudo-v0.8.2
+   cat >> Puppetfile <<'EOF'
+   # selsudo v0.8.2: puppet/selsudo from github.com/erobhal/selsudo, copied in (r10k cannot install a module
+   # from a subdirectory of a repository).
+   mod 'selsudo', :local => true
+   EOF
+   ```
+
+   It needs `puppet-selinux` 6.x and `puppetlabs-stdlib`, which the control repository already has.
+
+2. **The approved output.** Take it from the main branch of the role repository, not from `admin01`: only what
+   was approved, and nothing else. Note the commit, for the commit message.
+
+   ```bash
+   git clone --quiet https://github.com/example-org/prodlab-selsudo.git /tmp/prodlab-selsudo
+   git -C /tmp/prodlab-selsudo log --oneline -1
+   rm -rf modules/profile/files/selsudo
+   mkdir -p modules/profile/files/selsudo
+   cp -r /tmp/prodlab-selsudo/out/el9 /tmp/prodlab-selsudo/out/el10 /tmp/prodlab-selsudo/out/roles.list \
+       modules/profile/files/selsudo/
+   rm -rf /tmp/prodlab-selsudo
+   cat >> .gitattributes <<'EOF'
+   # selsudo output: compiled policy and files to install as they are, never converted.
+   modules/profile/files/selsudo/** -text
+   EOF
+   ```
+
+   Replace the whole directory each time, never single files: a server must never get a mix of old and new
+   output. The `.gitattributes` line keeps git from converting anything in it on a Windows workstation.
+
+   If your control repository has CI that checks every `*.pp` file (`puppet parser validate`, `puppet-lint`),
+   exclude `modules/profile/files/`: the compiled SELinux modules are also called `.pp`, but are not Puppet
+   code.
+
+3. **The profile.** `modules/profile/manifests/selsudo.pp`:
+
+   ```puppet
+   # @summary The selsudo roles of this server, chosen in Hiera (profile::selsudo::roles).
+   #
+   # A server without roles gets nothing of selsudo. To take a role off a server, set it to absent and let
+   # every server run, then delete the line. Deleting the line straight away leaves the role's policy module,
+   # contexts files and labels behind (its sudoers rules are purged).
+   #
+   # @param roles
+   #   Role file name (its `name`, module selsudo_<name>) => present or absent.
+   class profile::selsudo (
+     Hash[String[1], Enum['present', 'absent']] $roles = {},
+   ) {
+     unless $roles.empty {
+       $files = "profile/selsudo/el${facts['os']['release']['major']}"
+
+       class { 'selsudo::login':
+         files => $files,
+       }
+
+       $roles.each |$name, $ensure| {
+         selsudo::roles { $name:
+           ensure => $ensure,
+           files  => $files,
+         }
+
+         # The module relabels the unit files of roles with services, and systemd keeps the old label until
+         # it is reloaded (selsudo README section 4). Runs only when the role's resources change.
+         systemd::daemon_reload { "selsudo-${name}":
+           subscribe => Selsudo::Roles[$name],
+         }
+       }
+     }
+   }
+   ```
+
+   | Part | What it does |
+   |---|---|
+   | `Hash[..., Enum['present', 'absent']]` | Each role file is named with its state, so removing one is a change of word, not a deleted line |
+   | `unless $roles.empty` | Servers without roles get nothing: no module, no guards, no relabeled `/etc/sudo.conf` |
+   | `profile/selsudo/el9` or `el10` | The output for the server's own release |
+   | `systemd::daemon_reload` | From `puppet-systemd`, already in the `Puppetfile`; instead of an `exec` of our own |
+
+   The profile does not read `roles.list`: Hiera decides. A role file named in Hiera without its output stops the
+   catalog with an error, which is what you want.
+
+   Include it in the baseline, after SELinux, in `modules/profile/manifests/base.pp`:
+
+   ```puppet
+     include profile::selinux
+     include profile::selsudo
+   ```
+
+4. **Which server gets the role.** In `hiera/nodes/web01.example.com.yaml`:
+
+   ```yaml
+   # selsudo role files on this server (profile::selsudo).
+   profile::selsudo::roles:
+     web: present
+   ```
+
+5. Commit with the role repository's commit in the message, push the branch, and run it with `--noop` on
+   `web01` (environment `selsudo_web`):
+
+   ```bash
+   git add -A
+   git commit -m "selsudo: webadmins role on web01 (role repository e6c1e71)"
+   git push -u origin selsudo-web
+   ```
+
+   ```bash
+   sudo /opt/puppetlabs/bin/puppet agent -t --noop --environment selsudo_web
+   ```
+
+   Run the same on `db01` and `admin01`: nothing should change there, since they have no roles.
+
+**Expected result.** On `web01`, about 30 lines ending in `(noop)`, all of them selsudo's or `puppet-selinux`'s:
+
+| Resources | What they are |
+|---|---|
+| `Selsudo::Login/File[/etc/selsudo]`, `[/etc/selsudo/sudoers.d]`, `[/etc/sudoers.d/selsudo]` | Where the sudo rules go, and the line that includes them |
+| `Selsudo::Login/File[/usr/share/selinux/selsudo/...cil]`, `Selmodule[selsudo_*_guard]` | The three guards |
+| `Selinux::Module[selsudo_login]`, `Selinux::Module[selsudo_web]` | The policy modules |
+| `Selsudo::Roles[web]/File[/etc/selinux/targeted/contexts/users/webadmin_u]` | Where members may log in |
+| `Selsudo::Roles[web]/Selinux::Login[selsudo_web %webadmins]` | The group mapping |
+| `Selsudo::Roles[web]/File[/etc/selsudo/sudoers.d/selsudo_web_webadmin_webadmins]` | The role's sudo rule |
+| `Selinux::Exec_restorecon[/etc/sudo.conf]`, `Systemd::Daemon_reload[selsudo-web]` | Relabel `sudo.conf`, reload systemd |
+| `Selinux::Build/File[/opt/puppetlabs/puppet/cache/puppet-selinux...]` | `puppet-selinux`'s working directory, the first time a server gets a module |
+
+Nothing outside these: no nginx, sudo or other changes. On `db01` and `admin01` the run lists no `(noop)` lines
+at all. That is what you want to see: the servers without roles are untouched.
+
+**Leave the old rule for now.** `/etc/sudoers.d/30_webadmins` stays until the role is tested (step 9). While both
+exist, the new rule wins for the commands they share: sudo uses the last rule that matches, and the file
+`/etc/sudoers.d/selsudo` is read after `30_webadmins`.
+
+**Later role changes.** This first time the branch holds code (the module, the profile), which you review like
+any change to the control repository. After that, a changed or new role is already reviewed in the role
+repository, and what reaches the control repository is a copy of what was approved. If the same person or team
+owns both repositories, a second review adds nothing. Copy the output as in item 2 and commit it straight to
+`production`:
+
+```bash
+cd ~/prodlab-control
+git switch production
+git pull
+git clone --quiet https://github.com/example-org/prodlab-selsudo.git /tmp/prodlab-selsudo
+rm -rf modules/profile/files/selsudo
+mkdir -p modules/profile/files/selsudo
+cp -r /tmp/prodlab-selsudo/out/el9 /tmp/prodlab-selsudo/out/el10 /tmp/prodlab-selsudo/out/roles.list \
+    modules/profile/files/selsudo/
+git add -A modules/profile/files/selsudo
+git commit -m "selsudo: role repository $(git -C /tmp/prodlab-selsudo log -1 --format=%h)"
+rm -rf /tmp/prodlab-selsudo
+git push
+```
+
+A new role on a server is also a line in Hiera, which goes through your usual review. If someone else owns the
+control repository, use a pull request there as in item 5.
+
+### Step 8: Deploy the role and try it as a member
+
+**Why.** This is where the role meets a real person. After this step, a member of `webadmins` who logs in to
+`web01` is confined, and `sudo` runs the role's commands in the role's SELinux domain. The test is the one from
+part 1: the vim shell escape that gave a root shell.
+
+**Before you start.** Take a snapshot of `web01` (or whatever your organisation uses), so that you can go back.
+In the example environment, on the Docker host:
+
+```bash
+docker stop prodlab-web01
+docker run --rm --entrypoint qemu-img -v prodlab-web01-disk:/vm prodlab/vm snapshot -c fore-selsudo /vm/disk.qcow2
+docker start prodlab-web01
+```
+
+**Do this.**
+
+1. Merge the branch into `production` (through review, as any change) and wait for r10k.
+
+2. On `web01`, as an administrator:
+
+   ```bash
+   sudo /opt/puppetlabs/bin/puppet agent -t
+   ```
+
+   The same lines as the `--noop` run come, without `(noop)`. Run it once more: the second run should change
+   nothing.
+
+3. Check what is in place:
+
+   ```bash
+   sudo semodule -l | grep selsudo                  # selsudo_login, selsudo_web and the three guards
+   sudo semanage login -l | grep webadmins          # %webadmins  webadmin_u
+   sudo ls /etc/selsudo/sudoers.d                   # selsudo_web_webadmin_webadmins
+   ```
+
+4. Log in as a member, `bob`, with a new login. A session that was open before the Puppet run still has the
+   old context: the mapping applies from the next login.
+
+   ```bash
+   ssh bob@web01
+   id -Z                                            # webadmin_u:..., not unconfined_u
+   sudo -l                                          # the role's rule, with ROLE=webadmin_r, comes last
+   ```
+
+5. Try what the role is for, and what it is not:
+
+   ```bash
+   sudo systemctl status nginx                      # allowed
+   sudo vim /etc/nginx/nginx.conf                   # allowed; then in vim:
+   #   :!id -Z                                      # webadmin_u:webadmin_r:webadmin_t, not unconfined_t
+   #   :!cat /etc/shadow                            # Permission denied
+   #   :q!
+   sudo tail -f /var/log/nginx/../../../etc/shadow  # sudo allows it (* matches /), SELinux does not
+   ```
+
+**Check.** Look for AVC records with the role's context on `web01` (or on the log server):
+
+```bash
+sudo grep 'scontext=webadmin_u' /var/log/audit/audit.log | grep -E 'shadow|etc_t|admin_home_t'
+```
+
+**Expected result.** In the lab, on `web01`:
+
+- Both Puppet runs went through, the second with no changes. `semodule -l` listed the five modules,
+  `semanage login -l` showed `%webadmins  webadmin_u  s0-s0:c0.c1023`, and `/etc/sudo.conf` got the type
+  `selsudo_sudo_conf_t`.
+- `:!cat /etc/shadow` in vim and the `tail` with `../` were both denied, as `shadow_t` `read` for
+  `webadmin_u:webadmin_r:webadmin_t`. The sudo log shows the `tail` command as allowed: sudo let it through, SELinux
+  stopped it.
+
+```text
+type=AVC msg=audit(...): avc:  denied  { read } for  pid=3216 comm="cat" name="shadow" ... scontext=webadmin_u:webadmin_r:webadmin_t:s0-s0:c0.c1023 tcontext=system_u:object_r:shadow_t:s0 tclass=file permissive=0
+type=AVC msg=audit(...): avc:  denied  { read } for  pid=3233 comm="tail" name="shadow" ... scontext=webadmin_u:webadmin_r:webadmin_t:s0-s0:c0.c1023 tcontext=system_u:object_r:shadow_t:s0 tclass=file permissive=0
+```
+
+**Side effects seen in the lab.** The role is confined for everything, not only for what it should not do. Expect
+these denials, which are harmless but noisy:
+
+| Program | Denied | What it means |
+|---|---|---|
+| `systemctl status` | Reading the journal (`syslogd_var_run_t`, `var_log_t`), `/proc` of nginx | The status shows no log lines |
+| `less`, as the pager of `systemctl status` | `/root/.lesshst`, opening the terminal by its path (it falls back to `/dev/tty`) | A few records. Before selsudo 0.8.2, `getattr` on about 140 device files in `/dev` as well |
+| `vim` | `/etc/vimrc` and `/etc/nsswitch.conf` (`etc_t`), `/root/.viminfo` (`admin_home_t`) | vim starts without the system settings and keeps no history |
+
+`etc_t` is denied on purpose (`selsudo_role_guard`): it is also the type of files such as `/etc/sudoers.d`
+fragments that must stay out of the role's reach. `/root` is the home directory because sudo sets `HOME` to the
+target user's (`always_set_home` in `/etc/sudoers`).
+
+### Step 9: Remove the old sudo rule
+
+**Why.** Until now the old rule has been there too. It no longer matters for the commands both rules give, because
+the new rule is read last and wins. But a member could still run anything the old rule allows and the new one
+does not, without the role, and the old shell escape would be back if the files were ever read in another order.
+The role is tested, so the old rule goes.
+
+**Do this.** In the control repository, remove the rule and the aliases that only it used, in `hiera/common.yaml`:
+
+```yaml
+sudo::configs:
+  aliases:
+    priority: 10
+    content:
+      - 'Host_Alias DBSERVERS  = db01, db01.example.com'
+      - 'Cmnd_Alias POSTGRES   = /usr/bin/systemctl * postgresql'
+  sysadmins:
+    priority: 20
+    content:
+      - '%sysadmins ALL=(ALL) ALL'
+  # webadmins: replaced by the selsudo role web (profile::selsudo, role repository example-org/prodlab-selsudo).
+  dbadmins:
+    ...
+```
+
+The lines `Host_Alias WEBSERVERS`, `Cmnd_Alias NGINX` and the `webadmins:` block are gone. `saz/sudo` removes the
+file `/etc/sudoers.d/30_webadmins` itself, since Puppet no longer manages it. It does not touch
+`/etc/sudoers.d/selsudo`, which `selsudo::login` manages.
+
+Push to a branch, run it with `--noop` on `web01`, merge, and run Puppet.
+
+**Check.** On `web01`, as an administrator, and then as a member with a new login:
+
+```bash
+sudo ls /etc/sudoers.d                 # no 30_webadmins; selsudo is still there
+sudo -l -U bob                         # only the rule with ROLE=webadmin_r
+```
+
+**Expected result.** In the lab, `--noop` listed `File[/etc/sudoers.d/30_webadmins]` as removed and the new content
+of `10_aliases`, nothing else. After the run, `sudo -l -U bob` listed one rule:
+
+```text
+User bob may run the following commands on web01:
+    (root) ROLE=webadmin_r TYPE=webadmin_t /usr/bin/systemctl start nginx.service, /usr/bin/systemctl start nginx, ...
+```
+
+As `bob`, `sudo systemctl restart nginx` restarted nginx with no AVC records, and `sudo id` was refused by sudo
+(`command not allowed` in `/var/log/secure`).
+
+### Updating selsudo
+
+A new selsudo release changes the generated files, even when the role files stay the same: the version is written
+into every one of them, and a fix may change the policy. In the lab, selsudo 0.8.2 (search in `/dev/pts` for the
+role domains) went through the same path as a role change. Nothing new is needed for it:
+
+1. On `admin01`, fetch the release: `cd ~/selsudo && git fetch --tags && git checkout v0.8.2`.
+2. In the role repository, on a branch: generate again for both releases (step 5, items 2–3), commit and push.
+3. Review the pull request (step 6). Every generated file changes; the `.te` files show what really changed.
+4. Copy the output to the control repository (step 7, *Later role changes*) and let Puppet run.
+
+When the Puppet module itself changes (`puppet/selsudo` in the release notes), copy it to `modules/selsudo` as
+well (step 7, item 1), in the same commit. For 0.8.2 it did not change.
+
+**Result in the lab.** After 0.8.2, one `sudo systemctl status nginx` as `bob` left 8 AVC records instead of about
+150: the journal, `/proc` of nginx, `/root/.lesshst`, and `less` trying to open the terminal by its path, which it
+may not (it is `user_devpts_t`, the type of every user's terminal) and then reaches through `/dev/tty`.
