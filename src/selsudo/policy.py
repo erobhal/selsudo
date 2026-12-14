@@ -387,6 +387,10 @@ miscfiles_read_localization({d})
 # userdom_use_user_terminals(), which opens every user's terminal, root's sessions included.
 userdom_use_inherited_user_terminals({d})
 term_use_controlling_term({d})
+# Search in /dev/pts, so that ttyname() can stat the terminal it was given. Without it glibc falls back to
+# scanning /dev, and every pager (less, from systemctl status) leaves over a hundred getattr denials.
+# Search only: the domain cannot list /dev/pts or open other terminals.
+term_search_ptys({d})
 
 # /etc may be searched to reach the role's own paths, but not read: as root with DAC overrides, read on
 # etc_t would expose every root-only file there, other applications' passwords included.

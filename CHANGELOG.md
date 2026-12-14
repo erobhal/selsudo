@@ -4,6 +4,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-14
+
+### Fixed
+
+- A pager started in a role, such as `less` from `systemctl status`, no longer leaves over a hundred AVC
+  records. The role domains may now search `/dev/pts`, so that `ttyname()` finds the terminal without scanning
+  `/dev`. They still cannot list it or open another terminal.
+
 ## [0.8.1] - 2026-12-14
 
 ### Added
