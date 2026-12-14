@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - A plain-language introduction at the top of the README, and a draft implementation guide
   (`docs/implementation-guide.md`): central logging, then SELinux, then selsudo.
+- `SELSUDO_DOCKER` sets the docker command of the scripts in `tools/` and `demo/`, for example `sudo docker`
+  for an account outside the docker group. Only docker runs through sudo; the files the tools write back stay
+  the caller's.
 
 ## [0.8.0] - 2026-12-07
 

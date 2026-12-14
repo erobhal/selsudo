@@ -31,7 +31,7 @@ compose() {
     if [ -f "$SELSUDO_KEY.pub" ]; then
         vars+=("EXTRA_AUTHORIZED_KEY=$(tr -d "'\r\n" < "$SELSUDO_KEY.pub")")
     fi
-    on_host env "${vars[@]}" docker compose -f - "$@" < "$repo/demo/compose.yaml"
+    dock_env "${vars[@]}" -- compose -f - "$@" < "$repo/demo/compose.yaml"
 }
 
 case ${1:-} in

@@ -14,6 +14,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 SELSUDO_HOST=${SELSUDO_HOST:-}                          # empty: local Docker
 SELSUDO_KEY=${SELSUDO_KEY:-$HOME/.ssh/id_ed25519}       # SSH key for SELSUDO_HOST
+SELSUDO_DOCKER=${SELSUDO_DOCKER:-docker}                # "sudo docker" if you are not in the docker group
 SELSUDO_BUILD_IMAGE=${SELSUDO_BUILD_IMAGE:-selsudo-build}       # + -el9 / -el10 (build/Dockerfile)
 SELSUDO_TESTVM_IMAGE=${SELSUDO_TESTVM_IMAGE:-selsudo-testvm}   # testvm/Dockerfile
 SELSUDO_TESTVM=${SELSUDO_TESTVM:-selsudo-testvm}               # the running test VM container
@@ -39,4 +40,16 @@ on_host() {
     fi
 }
 
-dock() { on_host docker "$@"; }
+# The docker command, as words. Its last word is the docker program; the words before it (such as sudo) run it.
+read -r -a docker_cmd <<< "$SELSUDO_DOCKER"
+
+dock() { on_host "${docker_cmd[@]}" "$@"; }
+
+# Runs docker with extra environment variables: dock_env VAR=value ... -- docker arguments. The variables are
+# set just before the docker program, after sudo if there is one, because sudo removes the caller's environment.
+dock_env() {
+    local n=$((${#docker_cmd[@]} - 1)) vars=()
+    while [ "$1" != -- ]; do vars+=("$1"); shift; done
+    shift
+    on_host "${docker_cmd[@]:0:n}" env "${vars[@]}" "${docker_cmd[n]}" "$@"
+}
