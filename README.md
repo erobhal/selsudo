@@ -76,6 +76,10 @@ docker build --build-arg EL=9 -t selsudo-build-el9 - < build/Dockerfile
 OUT=out tools/remote.sh el9 "selsudo generate examples/myapp.yaml"
 ```
 
+If you run docker through sudo, because you are not in the docker group, put `sudo` before `docker build`
+and set `SELSUDO_DOCKER="sudo docker"` for the tools:
+`SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el9 "..."`. The files in `out/` are still yours.
+
 The last command prints what it decided and writes the result to `out/el9/`:
 
 ```text
@@ -478,7 +482,8 @@ with SSSD stopped the accounts cannot log in.
 ## 7. Development
 
 Docker runs locally by default; with `SELSUDO_HOST` in `tools/local.env` (see `tools/local.env.example`)
-every docker command goes to that host over SSH instead, so a workstation without Docker works too. Set up
+every docker command goes to that host over SSH instead, so a workstation without Docker works too. With
+`SELSUDO_DOCKER="sudo docker"` the tools run docker through sudo, for an account outside the docker group. Set up
 the build images and test VMs once, as described in [testvm/README.md](testvm/README.md) (the VMs need
 `/dev/kvm`):
 
