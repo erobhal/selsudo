@@ -1,7 +1,8 @@
 # Implementation guide: central logging, SELinux and selsudo
 
-Draft, 2026-12-13. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
-(`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 5 (enforcing mode) is tested on all three. Part 2 step 4
+Draft, 2026-12-14. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
+(`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 5 (enforcing mode) is tested on all three, and step 6
+(containers) on `admin01`. Part 2 step 4
 uses a command that is not in a release yet. Part 3 (selsudo) follows.
 
 ## About this guide
@@ -1049,8 +1050,8 @@ containers unless `"selinux-enabled": true` is set in `/etc/docker/daemon.json`,
 ("super privileged container"). That gives no records, and the containers work the same in enforcing mode.
 But SELinux does not protect the server from them: a container started with sudo that mounts `/` can read and
 change everything. Turning the setting on gives each container `container_t` and its own categories, and
-then every mounted directory needs `:z` or `:Z`. That is a decision of its own, and this guide does not make
-it in this step.
+then every mounted directory needs `:z` or `:Z`. That is a decision of its own, made in step 6, after the
+switch.
 
 **Do this.** For one server, in the example `web01`. On `db01` and `admin01` the same Hiera line was the whole
 change: `db01` needed only the file rule from step 4, which was already in place, and `admin01` needed
@@ -1159,3 +1160,126 @@ you waited for in step 3.
 
 In the lab all three servers run in enforcing mode, and each has passed a reboot, with no records after the
 switch. The services are confined. The people who log in, Puppet and the containers on `admin01` are not.
+
+### Step 6: Confine the containers
+
+**Why.** Step 5 showed that the containers on `admin01` run as `spc_t`, a domain that is allowed almost
+everything. A program in a container that is taken over, or a container that mounts more than it should, can
+then reach the whole server, and SELinux logs nothing. With `"selinux-enabled": true` in
+`/etc/docker/daemon.json`, Docker gives each container two things:
+
+- **The domain `container_t`.** It may use files of the type `container_file_t`, and is denied the server's
+  own files, such as those in `/etc`, `/home` and `/tmp`.
+- **Its own pair of categories**, chosen at random when the container starts, for example `s0:c126,c667`.
+  This is MCS (Multi-Category Security): a file with the categories `c40,c726` can only be used by a container
+  with the same pair, even if both have the right type. That keeps containers apart from each other, also when
+  the process in the container runs as root.
+
+**What it does not do.** It does not limit the person who runs Docker. Anyone who may run `sudo docker` can
+start a container with `--security-opt label=disable` (or `--privileged`) and get `spc_t` back. The setting
+protects the server against the containers, not against the person who starts them. Who may run Docker is
+decided by sudo, and in part 3 by selsudo.
+
+**Bind mounts.** A host directory mounted into a container (`-v /srv/data:/data`) keeps its own label, so
+`container_t` is denied it. Two options make Docker relabel the directory on the host:
+
+| Option | Label on the host directory | Who can use it |
+|---|---|---|
+| `:z` | `container_file_t:s0` | Every container: shared |
+| `:Z` | `container_file_t:s0:c40,c726` | Only this container: private |
+| neither | unchanged | No container |
+
+Use them only on directories that are there for the containers. `-v /etc:/x:Z` or `-v /home:/x:z` relabels
+the server's own files, and sshd, logins or other services may then be denied them. Named volumes
+(`docker volume`, `volumes:` in a Compose file) are labeled by Docker itself and need neither option.
+
+**Try it first.** On `admin01`, by hand, in the open session. This was done in enforcing mode. Nothing runs in
+a container on the server yet, so the restarts stop nothing; check that with `sudo docker ps -a` first.
+
+```bash
+echo '{"selinux-enabled": true}' | sudo tee /etc/docker/daemon.json
+sudo systemctl restart docker
+sudo docker info --format '{{.SecurityOptions}}'             # [... name=selinux name=cgroupns]
+sudo docker run --rm alpine cat /proc/self/attr/current      # system_u:system_r:container_t:s0:c126,c667
+mkdir /tmp/prov && echo hello > /tmp/prov/file
+sudo docker run --rm -v /tmp/prov:/d alpine cat /d/file       # Permission denied (user_tmp_t)
+sudo docker run --rm -v /tmp/prov:/d:z alpine cat /d/file     # hello, container_file_t:s0
+sudo docker run --rm -v /tmp/prov:/d:Z alpine cat /d/file     # hello, container_file_t:s0:c40,c726
+sudo docker run --rm -v /tmp/prov:/d alpine cat /d/file       # Permission denied (other categories)
+sudo docker run --rm --security-opt label=disable -v /tmp/prov:/d alpine cat /d/file   # hello, as spc_t
+```
+
+Check the label after each mount with `ls -Z /tmp/prov/file`. Each new container gets a new pair. After `:z`
+any container can read the file, also one started without an option. Undo the test:
+
+```bash
+sudo rm /etc/docker/daemon.json
+sudo systemctl restart docker
+rm -rf /tmp/prov
+```
+
+**A denial between containers can be silent.** The first denial above, `container_t` on `user_tmp_t`, gave an
+AVC record. The denial between categories did not: the container got `Permission denied`, and the audit log had
+nothing. So when a container cannot read a mounted directory, start from the program's own error message and
+`ls -Z` on the host, not from the audit log. Also note that `ausearch -ts recent` covers only the last ten
+minutes.
+
+**Do this.** In `modules/profile/manifests/docker.pp`, last in the class:
+
+```puppet
+  # SELinux labels for containers: each one runs as container_t with its own categories (MCS)
+  # instead of the unconfined spc_t. Bind mounts of host directories need :z (shared) or :Z (private).
+  # It does not limit whoever runs docker: --security-opt label=disable gives spc_t again.
+  # A change of this file restarts Docker, which stops running containers.
+  file { '/etc/docker/daemon.json':
+    ensure  => file,
+    owner   => 'root',
+    group   => 'root',
+    mode    => '0644',
+    content => "{\n  \"selinux-enabled\": true\n}\n",
+    require => Package['docker-ce'],
+    notify  => Service['docker'],
+  }
+```
+
+`notify` restarts Docker when the file changes, and only then. The file gets the label
+`container_config_t` from the rules that come with `container-selinux`, so no file rule of your own is needed.
+If the file already exists on your servers with other settings, put all of them in `content`: Puppet owns the
+whole file.
+
+Push to a branch and run it with `--noop` on the server. Puppet lists the file and the restart:
+
+```text
+/Stage[main]/Profile::Docker/File[/etc/docker/daemon.json]/ensure: defined content as '{sha256}2e88a1b1...' (noop)
+/Stage[main]/Profile::Docker/Service[docker]: Would have triggered 'refresh' from 1 event
+```
+
+Merge, push and wait for r10k as before. Check first whether the scheduled run has already made the change
+(`ls -l /etc/docker/daemon.json`); otherwise run `sudo /opt/puppetlabs/bin/puppet agent -t`, which shows the same
+lines without `(noop)` and with `Triggered 'refresh'`.
+
+**Check.**
+
+```bash
+sudo docker info --format '{{.SecurityOptions}}'             # name=selinux is listed
+sudo docker run --rm alpine cat /proc/self/attr/current      # container_t:s0:cNNN,cNNN
+ls -Z /etc/docker/daemon.json                                # container_config_t
+systemctl is-active docker                                   # active
+```
+
+**Expected result.** In the lab the Puppet run that created the file and restarted Docker took 3 seconds.
+`dockerd` and `containerd` still run as `container_runtime_t`, and there were no records and no failed
+services.
+
+**If something breaks.** Remove `file { '/etc/docker/daemon.json': }` from the profile, or set
+`ensure => absent`, merge it, and run Puppet. To undo it at once on the server, stop the agent with
+`puppet agent --disable`, then remove the file and restart Docker as in the test above.
+
+**Before the first containers run for good.** Each change of `daemon.json` restarts Docker, and containers
+without a restart policy stay stopped. Set `restart: unless-stopped` in the Compose files, and consider
+`"live-restore": true` in `daemon.json`, which keeps containers running while Docker restarts. Check also that
+each container's mounts use named volumes, or `:z`/`:Z` on directories meant for it. A container that uses a
+device, such as `/dev/kvm`, may need the boolean `container_use_devices`; that is not tested here.
+
+After this step the services and the containers on `admin01` are confined. The people who log in, Puppet, and
+whoever runs Docker are not. Part 3 changes that for the people.
