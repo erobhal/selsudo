@@ -4,6 +4,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-14
+
 ### Added
 
 - A plain-language introduction at the top of the README, and a draft implementation guide
