@@ -52,10 +52,12 @@ def test_role_domain_reaches_no_etc_files_and_no_other_terminals():
     # Read on etc_t, as root with DAC overrides, would expose every root-only file in /etc;
     # userdom_use_user_terminals opens every user's terminal; systemd_exec_systemctl brings
     # the password agent.
-    for forbidden in ("files_read_etc_files", "userdom_use_user_terminals", "systemd_exec_systemctl"):
+    for forbidden in ("files_read_etc_files", "userdom_use_user_terminals", "systemd_exec_systemctl",
+                      "term_list_ptys", "term_use_all_ptys"):
         assert forbidden not in te, forbidden
     for needed in ("files_search_etc(appadmin_t)", "userdom_use_inherited_user_terminals(appadmin_t)",
-                   "term_use_controlling_term(appadmin_t)", "can_exec(appadmin_t, systemd_systemctl_exec_t)"):
+                   "term_use_controlling_term(appadmin_t)", "term_search_ptys(appadmin_t)",
+                   "can_exec(appadmin_t, systemd_systemctl_exec_t)"):
         assert needed in te, needed
 
 
