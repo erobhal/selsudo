@@ -81,6 +81,9 @@ class Facts:
     logins: dict[str, str] = field(default_factory=dict)              # login or %group -> SELinux user
     contexts: dict[str, str | None] = field(default_factory=dict)     # SELinux user -> file content
     sudoers_role_lines: list[tuple[str, str]] = field(default_factory=list)   # (file, line) with ROLE=
+    # (file, line): Defaults:<who> lines that set role or type. None: sudoers was not read (not in tests
+    # that leave it out), so nothing is reported about them.
+    sudoers_defaults: list[tuple[str, str]] | None = None
     labels: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)  # path -> (actual, rule)
     unreadable: set[str] = field(default_factory=set)  # label paths gather() could not read; in errors
     sudo_conf: str | None = None                                       # type of /etc/sudo.conf, if read
@@ -126,6 +129,34 @@ def sudoers_role_lines(path: str, text: str) -> list[tuple[str, str]]:
         if "ROLE=" in line:
             out.append((path, line))
     return out
+
+
+def sudoers_defaults_lines(path: str, text: str) -> list[tuple[str, str]]:
+    """Defaults lines bound to users or groups (Defaults:...) that set role or type, with continuation
+    lines joined. selsudo writes one per role group: Defaults:%group role=<role>_r, type=<role>_t."""
+    out, buf = [], ""
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if line.endswith("\\"):
+            buf += line[:-1] + " "
+            continue
+        line, buf = (buf + line).strip(), ""
+        if line.startswith("Defaults:") and re.search(r"\b(role|type)\s*=", line):
+            out.append((path, line))
+    return out
+
+
+def parse_defaults(line: str) -> tuple[list[str], dict[str, str]]:
+    """`Defaults:%a,%b role=x_r, type=x_t` -> (['%a', '%b'], {'role': 'x_r', 'type': 'x_t'}).
+    Options other than role and type are left out."""
+    head, _, rest = line[len("Defaults:"):].partition(" ")
+    who = [w.strip() for w in head.split(",") if w.strip()]
+    opts = {}
+    for item in rest.split(","):
+        key, sep, value = item.strip().partition("=")
+        if sep and key.strip() in ("role", "type"):
+            opts[key.strip()] = value.strip().strip("\"'")
+    return who, opts
 
 
 def read_enforce(path: str = ENFORCE_FILE) -> str:
@@ -226,10 +257,13 @@ def gather(configs: list[dict]) -> Facts:
         f.sudo_conf = _type_of_context(os.getxattr(SUDO_CONF, "security.selinux").decode())
     except OSError:
         pass
+    f.sudoers_defaults = []
     for path in sudoers_files():
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
-                f.sudoers_role_lines += sudoers_role_lines(path, fh.read())
+                text = fh.read()
+            f.sudoers_role_lines += sudoers_role_lines(path, text)
+            f.sudoers_defaults += sudoers_defaults_lines(path, text)
         except OSError as e:
             f.errors.append(f"cannot read {path}: {e}")
     return f
@@ -262,6 +296,7 @@ def evaluate(configs: list[dict], f: Facts) -> list[Finding]:
     out += _role_group_members(roles, f)
     out += _stale_mappings(roles, f)
     out += _sudoers_role_lines(roles, f)
+    out += _sudoers_defaults(roles, f)
     out += _labels(configs, f)
     return out
 
@@ -416,6 +451,33 @@ def _sudoers_role_lines(roles: list[dict], f: Facts) -> list[Finding]:
             out.append(("ERROR", (f"{path}: ROLE= for {who}, which is not a mapped selsudo group. Unless {who} "
                                 f"is confined some other way, `sudo -r unconfined_r` gives unrestricted root: "
                                 f"{line}")))
+    return out
+
+
+def _sudoers_defaults(roles: list[dict], f: Facts) -> list[Finding]:
+    """Each role group's Defaults line, which runs every sudo rule of its members in the role. Without it,
+    rules without ROLE= (the site's own, or from other groups) run in the login domain, which the login guard
+    keeps sudo out of: members lose them without a word. sudo takes the last matching Defaults line, so
+    another line for the group that sets a different role or type is reported too."""
+    if f.sudoers_defaults is None:
+        return []
+    out: list[Finding] = []
+    for r in roles:
+        who = f"%{r['group']}"
+        found = [(path, line, opts) for path, line in f.sudoers_defaults
+                 for names, opts in [parse_defaults(line)] if who in names]
+        want = {"role": r["role"], "type": r["domain"]}
+        if not any(opts == want for _, _, opts in found):
+            out.append(("ERROR", (f"no line Defaults:{who} role={r['role']}, type={r['domain']} in sudoers: "
+                                 f"sudo rules of {r['group']} members without ROLE= are denied (the login guard "
+                                 f"keeps sudo out of {LOGIN_DOMAIN}). The Puppet module of selsudo 0.9.0 or "
+                                 "later writes it; else add it next to the group's rule")))
+        else:
+            out.append(("OK", f"{who}: every sudo rule of its members runs in {r['domain']}"))
+        for path, line, opts in found:
+            if opts != want:
+                out.append(("WARN", (f"{path}: {line} differs from the role's {r['role']}/{r['domain']}; if it "
+                                    "comes last, sudo uses it and the members' commands fail")))
     return out
 
 

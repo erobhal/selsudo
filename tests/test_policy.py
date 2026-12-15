@@ -77,7 +77,9 @@ def test_mappings_and_sudoers():
         "login -a -s applog_u -r s0-s0:c0.c1023 %myapp-logreaders",
     ]
     rules = [ln for ln in files["sudoers/selsudo_myapp"].splitlines() if not ln.startswith("#")]
-    assert rules == ["%myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL",
+    assert rules == ["Defaults:%myapp-admins role=appadmin_r, type=appadmin_t",
+                     "%myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL",
+                     "Defaults:%myapp-logreaders role=applog_r, type=applog_t",
                      "%myapp-logreaders ALL=(root) ROLE=applog_r TYPE=applog_t ALL"]
 
 
@@ -308,8 +310,10 @@ def test_sudoers_command_alias_and_check_file():
         "ops": {"group": "ops", "full_root": True, "deny": ["/etc/shadow"]}}}
     files, _ = gen(data=data)
     rules = [ln for ln in files["sudoers/selsudo_myapp"].splitlines() if not ln.startswith("#")]
-    assert rules == ["Cmnd_Alias SELSUDO_MYAPP_APPLOG = /usr/bin/less",
+    assert rules == ["Defaults:%myapp-logreaders role=applog_r, type=applog_t",
+                     "Cmnd_Alias SELSUDO_MYAPP_APPLOG = /usr/bin/less",
                      "%myapp-logreaders ALL=(root) ROLE=applog_r TYPE=applog_t SELSUDO_MYAPP_APPLOG",
+                     "Defaults:%ops role=ops_r, type=ops_t",
                      "%ops ALL=(root) ROLE=ops_r TYPE=ops_t ALL"]
     roles = json.loads(files["check/selsudo_myapp.json"])["roles"]
     assert roles[0]["commands"] == ["/usr/bin/less"] and roles[1]["commands"] is None
@@ -356,3 +360,108 @@ def test_kept_unit_type_is_not_listed_as_new():
                                for d in ("/usr/lib/systemd/system", "/etc/systemd/system")})
     labels = json.loads(gen(lookup, data)[0]["check/selsudo_x.json"])["labels"]
     assert not any(lab["type"] == "selsudo_other_unit_t" and lab["new"] for lab in labels)
+
+
+# connect: (0.9.0)
+
+CONNECT_DATA = {"name": "db", "roles": {"dbadmin": {
+    "group": "dbadmins", "services": [{"unit": "postgresql.service", "allow": ["status"]}],
+    "connect": ["postgresql"]}}}
+PG_TYPES = {("type", t) for t in ("postgresql_t", "postgresql_var_run_t", "postgresql_db_t")}
+
+
+def test_connect_uses_the_platform_interfaces():
+    files, notes = gen(FakeLookup(existing=PG_TYPES), CONNECT_DATA)
+    te = files["policy/selsudo_db.te"]
+    assert "# connect to postgresql as a client\npostgresql_stream_connect(dbadmin_t)\n" \
+           "postgresql_search_db(dbadmin_t)\n" in te
+    assert "postgresql_manage_db" not in te
+    assert any("connects to postgresql as a client" in n for n in notes)
+    roles = json.loads(files["check/selsudo_db.json"])["roles"]
+    assert roles[0]["connect"] == ["postgresql"]
+
+
+def test_connect_needs_the_service_types_in_the_target():
+    with pytest.raises(GenerateError, match="connect/0: postgresql: no type postgresql_t"):
+        gen(FakeLookup(), CONNECT_DATA)
+
+
+# types: (0.9.0)
+
+def types_data(*entries):
+    return {"name": "db", "roles": {"dbfiles": {"group": "dbusers", "types": list(entries)}}}
+
+
+def known(*types):
+    return {(k, t) for t in types for k in ("type", "file_type")}
+
+
+def test_types_grant_the_type_as_a_tree_and_search_above_the_paths():
+    lookup = FakeLookup(existing=known("postgresql_db_t"), types={"/data/pgsql": "postgresql_db_t"})
+    files, notes = gen(lookup, types_data({"type": "postgresql_db_t", "access": "manage",
+                                           "paths": ["/data/pgsql"]}))
+    te = files["policy/selsudo_db.te"]
+    assert "# type postgresql_db_t (manage)\nmanage_dirs_pattern(dbfiles_t, postgresql_db_t, postgresql_db_t)\n" in te
+    assert "manage_files_pattern(dbfiles_t, postgresql_db_t, postgresql_db_t)" in te
+    assert "allow dbfiles_t root_t:dir search_dir_perms;" in te
+    assert "allow dbfiles_t default_t:dir search_dir_perms;" in te
+    assert "\ttype postgresql_db_t;" in te
+    # Nothing is relabeled: no file context, no label for check.
+    assert "postgresql_db_t" not in files["policy/selsudo_db.fc"]
+    check = json.loads(files["check/selsudo_db.json"])
+    assert check["labels"] == [] and check["relabel"] == []
+    assert check["roles"][0]["types"] == [{"type": "postgresql_db_t", "access": "manage", "paths": ["/data/pgsql"]}]
+    assert any("every file with this type" in n for n in notes)
+
+
+def test_types_path_with_another_type_is_noted():
+    lookup = FakeLookup(existing=known("postgresql_db_t"))
+    _, notes = gen(lookup, types_data({"type": "postgresql_db_t", "access": "read", "paths": ["/data/pgsql"]}))
+    assert any("/data/pgsql: has the type default_t in this policy, not postgresql_db_t" in n for n in notes)
+
+
+def test_types_without_paths_is_noted():
+    _, notes = gen(FakeLookup(existing=known("postgresql_db_t")),
+                   types_data({"type": "postgresql_db_t", "access": "read"}))
+    assert any("no paths given" in n for n in notes)
+    te = _te_of(FakeLookup(existing=known("postgresql_db_t")), types_data({"type": "postgresql_db_t", "access": "read"}))
+    assert "search_dir_perms" not in te
+
+
+def _te_of(lookup, data):
+    return gen(lookup, data)[0]["policy/selsudo_db.te"]
+
+
+@pytest.mark.parametrize("t, existing, msg", [
+    ("nosuch_t", set(), "no type nosuch_t in the target policy"),
+    ("postgresql_t", {("type", "postgresql_t")}, "postgresql_t is not a file type"),
+    ("var_t", known("var_t"), "var_t is shared by many unrelated files"),
+    ("etc_t", known("etc_t"), "etc_t is shared by many unrelated files"),
+    ("shadow_t", known("shadow_t"), "shadow_t covers secrets"),
+    ("httpd_cert_t", known("httpd_cert_t"), "httpd_cert_t covers secrets"),
+    ("root_t", known("root_t"), "root_t is a system-wide type"),
+    ("locale_t", known("locale_t"), "locale_t is a system-wide type"),
+    ("sysfs_t", known("sysfs_t"), "sysfs_t is a system-wide type"),
+])
+def test_types_refused_by_generate(t, existing, msg):
+    with pytest.raises(GenerateError, match=msg):
+        gen(FakeLookup(existing=existing), types_data({"type": t, "access": "read"}))
+
+
+def test_types_generic_refused_even_with_force():
+    cfg = from_dict(types_data({"type": "var_t", "access": "read"}), force=True)
+    with pytest.raises(GenerateError, match="shared by many unrelated files"):
+        generate(cfg, FakeLookup(existing=known("var_t")), "el9")
+
+
+def test_types_sensitive_accepted_with_force():
+    cfg = from_dict(types_data({"type": "shadow_t", "access": "read"}), force=True)
+    files, _ = generate(cfg, FakeLookup(existing=known("shadow_t")), "el9")
+    assert "read_files_pattern(dbfiles_t, shadow_t, shadow_t)" in files["policy/selsudo_db.te"]
+    assert any("shadow_t" in w and "--force" in w for w in json.loads(files["check/selsudo_db.json"])["forced"])
+
+
+def test_types_paths_below_a_sensitive_directory_refused():
+    lookup = FakeLookup(existing=known("postgresql_db_t"), types={"/root": "admin_home_t"})
+    with pytest.raises(GenerateError, match="types/0: paths lie below directories of the type admin_home_t"):
+        gen(lookup, types_data({"type": "postgresql_db_t", "access": "read", "paths": ["/root/pgsql"]}))

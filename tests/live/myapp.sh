@@ -114,6 +114,13 @@ sudo semodule -i "$OUTDIR/policy/selsudo_login_guard.cil" \
 check deny "with the guard it is refused"               alice "$SUDO_U_ATTACK"
 check deny "with the guard: plain sudo -t selsudo_login_t" alice 'sudo -r selsudo_login_r -t selsudo_login_t id'
 
+echo "--- a site rule without ROLE= runs in the role (the group's Defaults line, 0.9.0)"
+echo '%myapp-admins ALL=(nobody) NOPASSWD: /usr/bin/id' > /tmp/site-sudoers
+sudo install -m 0440 /tmp/site-sudoers /etc/sudoers.d/zz-site
+equals "alice: sudo -u nobody under a site rule runs in appadmin_t" "appadmin_u:appadmin_r:appadmin_t" \
+    "$(ctx alice 'sudo -n -u nobody /usr/bin/id -Z')"
+sudo rm -f /etc/sudoers.d/zz-site
+
 echo "--- group membership"
 sudo usermod -aG myapp-admins carol
 equals "carol added: confined from the next login" "appadmin_u:selsudo_login_r:selsudo_login_t" "$(ctx carol)"

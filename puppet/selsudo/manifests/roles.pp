@@ -18,7 +18,8 @@
 #   present or absent.
 # @param manage_sudoers
 #   false if sudoers is managed elsewhere (for example a sudo module that purges /etc/sudoers.d). Then
-#   write one rule per group yourself (sudoers/selsudo_<name> in the output has them), and order each like
+#   write the Defaults line and the rule of each group yourself (sudoers/selsudo_<name> in the output has
+#   them; without the Defaults line, members' other sudo rules are denied), and order each like
 #   this define does: with ensure => present `require => Selinux::Login['selsudo_<name> %<group>']`, with
 #   ensure => absent, or when its group goes, `before => Class['selinux::config']`. Rules left behind
 #   without their mappings give unrestricted root (README section 6).

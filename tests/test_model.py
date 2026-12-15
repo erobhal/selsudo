@@ -237,7 +237,9 @@ def test_commands_missing_means_all_with_a_warning():
     cfg = from_dict(role())
     assert cfg.roles[0].sudo_commands() is None
     assert len(sudo_all_warnings(cfg)) == 1
-    assert cfg.roles[0].sudoers("selsudo_test") == "%devadmins ALL=(root) ROLE=devadmin_r TYPE=devadmin_t ALL\n"
+    assert cfg.roles[0].sudoers("selsudo_test") == (
+        "Defaults:%devadmins role=devadmin_r, type=devadmin_t\n"
+        "%devadmins ALL=(root) ROLE=devadmin_r TYPE=devadmin_t ALL\n")
 
 
 def test_commands_become_an_alias():
@@ -245,6 +247,7 @@ def test_commands_become_an_alias():
     cfg = from_dict(role(commands=["/usr/bin/cat", "/usr/bin/tail -n 100 /var/log/myapp/*"]))
     assert sudo_all_warnings(cfg) == []
     assert cfg.roles[0].sudoers("selsudo_test") == (
+        "Defaults:%devadmins role=devadmin_r, type=devadmin_t\n"
         "Cmnd_Alias SELSUDO_TEST_DEVADMIN = /usr/bin/cat, /usr/bin/tail -n 100 /var/log/myapp/*\n"
         "%devadmins ALL=(root) ROLE=devadmin_r TYPE=devadmin_t SELSUDO_TEST_DEVADMIN\n")
 
@@ -297,3 +300,67 @@ def test_commands_not_for_full_root():
 ])
 def test_empty_list_key_is_an_error(data, where):
     assert where in problems(data)
+
+
+# connect: client access to a service (0.9.0).
+
+def test_connect_known_service():
+    cfg = from_dict(role(connect=["postgresql"]))
+    assert cfg.roles[0].connect == ["postgresql"]
+
+
+def test_connect_alone_grants_something():
+    data = {"name": "test", "roles": {"dbclient": {"group": "dbusers", "connect": ["postgresql"]}}}
+    assert from_dict(data).roles[0].connect == ["postgresql"]
+
+
+@pytest.mark.parametrize("value, msg", [
+    (["oracle"], "knows how to connect to postgresql"),
+    (["postgresql", "postgresql"], "appears twice"),
+    ("postgresql", "expected list"),
+    ([{"name": "postgresql"}], "knows how to connect to"),
+])
+def test_connect_refused(value, msg):
+    assert msg in problems(role(connect=value))
+
+
+def test_connect_not_for_full_root():
+    data = {"name": "test", "roles": {"ops": {"group": "ops", "full_root": True, "deny": ["/etc/shadow"],
+                                              "connect": ["postgresql"]}}}
+    assert "a full_root role gets everything" in problems(data)
+
+
+# types: existing file types as they are (0.9.0).
+
+def test_types_with_paths():
+    cfg = from_dict(role(types=[{"type": "postgresql_db_t", "access": "manage", "paths": ["/data/pgsql/"]}]))
+    (ta,) = cfg.roles[0].types
+    assert (ta.type, ta.access, ta.paths) == ("postgresql_db_t", "manage", ("/data/pgsql",))
+
+
+def test_types_alone_grants_something():
+    data = {"name": "test", "roles": {"dbfiles": {"group": "dbusers",
+                                                  "types": [{"type": "postgresql_db_t", "access": "read"}]}}}
+    assert from_dict(data).roles[0].types[0].paths == ()
+
+
+@pytest.mark.parametrize("value, msg", [
+    ([{"type": "Bad", "access": "read"}], "an SELinux file type"),
+    ([{"type": "selsudo_x_t", "access": "read"}], "one of selsudo's own types"),
+    ([{"type": "x_t", "access": "write"}], "access: must be one of"),
+    ([{"type": "x_t"}], "missing key 'access'"),
+    ([{"type": "x_t", "access": "read", "path": "/x"}], "unknown key 'path'"),
+    ([{"type": "x_t", "access": "read", "paths": ["data"]}], "a literal directory"),
+    ([{"type": "x_t", "access": "read", "paths": ["/data/../etc"]}], "contains '.' or '..'"),
+    ([{"type": "x_t", "access": "read", "paths": ["/d", "/d/"]}], "/d/ appears twice"),
+    ([{"type": "x_t", "access": "read"}, {"type": "x_t", "access": "manage"}], "x_t appears twice"),
+    ("x_t", "expected list"),
+])
+def test_types_refused(value, msg):
+    assert msg in problems(role(types=value))
+
+
+def test_types_not_for_full_root():
+    data = {"name": "test", "roles": {"ops": {"group": "ops", "full_root": True, "deny": ["/etc/shadow"],
+                                              "types": [{"type": "x_t", "access": "read"}]}}}
+    assert "types: a full_root role gets everything" in problems(data)
