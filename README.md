@@ -171,7 +171,9 @@ roles:
   sudoers gives a meaning of its own (`, : = \ # " !`) are refused.
 - The `systemctl` commands of `services` are added automatically, with and without `.service`:
   `systemctl start myapp.service` and `systemctl start myapp`, plus `restart` when both `start` and `stop`
-  are allowed. A role with services and nothing else may write `commands: []`.
+  are allowed. Each also with `--no-ask-password`: without it `systemctl` starts its password agent,
+  which the role may not run (it could capture passphrases), and prints `Permission denied` although the
+  action succeeded. Members who type `sudo systemctl --no-ask-password reload myapp` see no error. A role with services and nothing else may write `commands: []`.
 - A list key left empty (`commands:`, `deny:` and the like, which YAML reads as null) is an error, not an
   empty list: an empty `commands:` could easily be meant as "no list", which would mean `ALL`.
 - Without `commands` the rule allows `ALL`, and `generate` warns: SELinux is then the

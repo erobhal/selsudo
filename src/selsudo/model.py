@@ -82,6 +82,7 @@ _SOURCE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")
 # file cannot write a rule of its own into the command list. * and ? are sudoers wildcards in arguments.
 _COMMAND = re.compile(r"(/[A-Za-z0-9._+-]+)+( [A-Za-z0-9._+/@%*?-]+)*")
 SYSTEMCTL = "/usr/bin/systemctl"
+NO_ASK_PASSWORD = "--no-ask-password"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 
 # The shared login module and the types it declares. A role file must not replace or extend them.
@@ -199,7 +200,9 @@ class Role:
     def sudo_commands(self) -> list[str] | None:
         """The command list of the role's sudoers rule, or None for ALL: the systemctl commands of its
         services, then the commands of the role file. restart comes with start and stop together. A unit
-        is listed with and without .service, the two ways people type it."""
+        is listed with and without .service, the two ways people type it, and each command also with
+        --no-ask-password: without it systemctl starts its password agent, which the role is denied (it
+        could capture passphrases), and prints "Permission denied" although the action succeeded."""
         if self.full_root or self.commands is None:
             return None
         out: list[str] = []
@@ -210,6 +213,7 @@ class Role:
             for a in actions:
                 for unit in (svc.unit, svc.stem):
                     out.append(f"{SYSTEMCTL} {a} {unit}")
+                    out.append(f"{SYSTEMCTL} {NO_ASK_PASSWORD} {a} {unit}")
         out += self.commands
         return list(dict.fromkeys(out))
 

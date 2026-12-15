@@ -20,6 +20,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `types:` in a role file: files of an existing SELinux type as they are, wherever they are (`/data/pgsql`),
   with `read`, `append` or `manage`. Optional `paths` give search on the directories above them; nothing is
   relabeled. Generic and system-wide types are refused, sensitive ones unless `--force`.
+- The `systemctl` commands of a role's services are also listed with `--no-ask-password`. Without it
+  `systemctl` prints `Permission denied` from its password agent, which the role is denied, although the
+  action succeeds (found in the lab on 2026-12-15).
 - `check` reports a role group without its `Defaults` line as an ERROR, and another `Defaults` line for the
   group with a different role as a WARN.
 

@@ -255,15 +255,15 @@ def test_commands_become_an_alias():
 def test_services_add_their_systemctl_commands():
     svc = [{"unit": "myapp.service", "allow": ["start", "stop", "status"]}]
     r = from_dict(role(services=svc, commands=[])).roles[0]
+    s, n = "/usr/bin/systemctl", "/usr/bin/systemctl --no-ask-password"
     assert r.sudo_commands() == [
-        "/usr/bin/systemctl start myapp.service", "/usr/bin/systemctl start myapp",
-        "/usr/bin/systemctl stop myapp.service", "/usr/bin/systemctl stop myapp",
-        "/usr/bin/systemctl restart myapp.service", "/usr/bin/systemctl restart myapp",
-        "/usr/bin/systemctl status myapp.service", "/usr/bin/systemctl status myapp",
-    ]
+        f"{c} {a} {u}" for a in ("start", "stop", "restart", "status") for u in ("myapp.service", "myapp")
+        for c in (s, n)]
     # enable only for the listed unit: closes the gap where systemd lets any unit be enabled.
     r = from_dict(role(services=[{"unit": "a.service", "allow": ["enable"]}], commands=[])).roles[0]
-    assert r.sudo_commands() == ["/usr/bin/systemctl enable a.service", "/usr/bin/systemctl enable a"]
+    assert r.sudo_commands() == ["/usr/bin/systemctl enable a.service",
+                                 "/usr/bin/systemctl --no-ask-password enable a.service",
+                                 "/usr/bin/systemctl enable a", "/usr/bin/systemctl --no-ask-password enable a"]
 
 
 def test_empty_commands_without_services_runs_nothing():

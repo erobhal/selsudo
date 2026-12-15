@@ -128,7 +128,7 @@ def help_page(group_hint: str = GROUP_HINT) -> str:
         "<code>reload</code>, <code>status</code>, <code>enable</code>, <code>disable</code>.</p>"
         "<p><code>commands</code> lists the programs members may run through sudo, with fixed arguments if "
         "you like (<code>*</code> matches anything). The <code>systemctl</code> commands of the services are "
-        "added by themselves (<code>restart</code> too, when both start and stop are allowed). Without "
+        "added by themselves (<code>restart</code> too, when both start and stop are allowed), each also with <code>--no-ask-password</code>, which spares members a misleading "Permission denied". Without "
         "<code>commands</code> sudo allows every command, only SELinux limits the role, the build warns, and "
         "a role with services can then enable or disable any service on the server. Programs that can start "
         "a shell (<code>vi</code>, <code>less</code>) give one, but still inside the role.</p>"
