@@ -455,9 +455,13 @@ sudoers rules last; remove in the reverse order, sudoers first. The commands are
 
 ### Editing role files in a browser (`selsudo web`)
 
-`selsudo web` lets you edit role files in a browser. It writes to git, so changes follow the same path as hand
-edits: review, merge, CI (`selsudo lint`, `selsudo generate`) and then Puppet. Point it at a clone of your role
-file repository. Nothing else should use that clone, and it needs permission to push to `origin`:
+`selsudo web` lets you edit role files in a browser. It is optional: nothing else in selsudo needs it, and
+role files edited directly in git take the same path. Run it on your administration host, next to the clone of
+the role file repository, not on the servers the roles are for.
+
+It writes to git, so changes follow the same path as hand edits: review, merge, CI (`selsudo lint`,
+`selsudo generate`) and then Puppet. Point it at a clone of your role file repository. Nothing else should
+use that clone, and it needs permission to push to `origin`:
 
 ```bash
 git clone git@gitlab.example:infra/control.git /var/lib/selsudo-web/control
