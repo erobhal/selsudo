@@ -12,6 +12,9 @@ import yaml
 TREE_SUFFIX = "(/.*)?"
 ACCESS = ("read", "append", "manage")
 SERVICE_PERMS = ("start", "stop", "status", "reload", "enable", "disable")
+# Services a role may connect to as a client (connect:). Each name stands for the platform's own interfaces,
+# chosen and tested in selsudo (policy.CONNECT_RULES), so a role author needs no SELinux types for it.
+CONNECT_SERVICES = ("postgresql",)
 
 # Paths too broad to get a type of their own. Relabeling them would affect the whole system.
 PROTECTED_PATHS = frozenset([
@@ -79,6 +82,7 @@ _SOURCE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")
 # file cannot write a rule of its own into the command list. * and ? are sudoers wildcards in arguments.
 _COMMAND = re.compile(r"(/[A-Za-z0-9._+-]+)+( [A-Za-z0-9._+/@%*?-]+)*")
 SYSTEMCTL = "/usr/bin/systemctl"
+NO_ASK_PASSWORD = "--no-ask-password"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 
 # The shared login module and the types it declares. A role file must not replace or extend them.
@@ -141,6 +145,16 @@ class FileAccess:
 
 
 @dataclass(frozen=True)
+class TypeAccess:
+    """Access to every file with an existing type (types: in a role file), wherever the files are."""
+    type: str
+    access: str               # read | append | manage, always as a tree: directories, files and links
+    # Where such files live, only so that the role may search the directories above them. Nothing is
+    # relabeled, and the paths need not lie below ALLOWED_ROOTS: reaching /data/pgsql is why types: exists.
+    paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Service:
     unit: str
     allow: tuple[str, ...]
@@ -166,6 +180,10 @@ class Role:
     # What members may run through sudo. None: the key is missing, and the sudoers rule says ALL (a
     # warning); the SELinux domain is then the only limit. Full-root roles always get ALL.
     commands: list[str] | None = None
+    # Services the role may connect to as a client, from CONNECT_SERVICES.
+    connect: list[str] = field(default_factory=list)
+    # Existing file types the role gets as they are (types:). Generate refuses generic and sensitive ones.
+    types: list[TypeAccess] = field(default_factory=list)
 
     @property
     def role(self) -> str:
@@ -182,7 +200,9 @@ class Role:
     def sudo_commands(self) -> list[str] | None:
         """The command list of the role's sudoers rule, or None for ALL: the systemctl commands of its
         services, then the commands of the role file. restart comes with start and stop together. A unit
-        is listed with and without .service, the two ways people type it."""
+        is listed with and without .service, the two ways people type it, and each command also with
+        --no-ask-password: without it systemctl starts its password agent, which the role is denied (it
+        could capture passphrases), and prints "Permission denied" although the action succeeded."""
         if self.full_root or self.commands is None:
             return None
         out: list[str] = []
@@ -193,17 +213,25 @@ class Role:
             for a in actions:
                 for unit in (svc.unit, svc.stem):
                     out.append(f"{SYSTEMCTL} {a} {unit}")
+                    out.append(f"{SYSTEMCTL} {NO_ASK_PASSWORD} {a} {unit}")
         out += self.commands
         return list(dict.fromkeys(out))
 
+    def defaults(self) -> str:
+        """The group's Defaults line: every sudo rule its members have, also the site's own rules without
+        ROLE=, runs in the role. Without it such rules would run in the login domain, which the login guard
+        keeps sudo out of, so members would silently lose them."""
+        return f"Defaults:%{self.group} role={self.role}, type={self.domain}"
+
     def sudoers(self, module: str) -> str:
-        """The role's sudoers lines: a command alias when it has a command list, and the rule."""
+        """The role's sudoers lines: the group's Defaults line, a command alias when it has a command list,
+        and the rule. The rule keeps ROLE=/TYPE= of its own, so it reads correctly without the Defaults line."""
         rule = f"%{self.group} ALL=(root) ROLE={self.role} TYPE={self.domain}"
         cmds = self.sudo_commands()
         if cmds is None:
-            return f"{rule} ALL\n"
+            return f"{self.defaults()}\n{rule} ALL\n"
         alias = f"{module}_{self.name}".upper()
-        return f"Cmnd_Alias {alias} = {', '.join(cmds)}\n{rule} {alias}\n"
+        return f"{self.defaults()}\nCmnd_Alias {alias} = {', '.join(cmds)}\n{rule} {alias}\n"
 
 
 @dataclass
@@ -379,6 +407,60 @@ def _commands(items: Any, where: str, problems: list[str]) -> list[str]:
     return out
 
 
+def _connect(items: Any, where: str, problems: list[str]) -> list[str]:
+    """Services the role connects to as a client: names from CONNECT_SERVICES."""
+    out: list[str] = []
+    if not _expect(items, list, where, problems):
+        return out
+    for i, s in enumerate(items):
+        w = f"{where}/{i}"
+        if s not in CONNECT_SERVICES:
+            problems.append(f"{w}: {s!r}: selsudo knows how to connect to {', '.join(CONNECT_SERVICES)}")
+        elif s in out:
+            problems.append(f"{w}: {s} appears twice in this role")
+        else:
+            out.append(s)
+    return out
+
+
+def _types(items: Any, where: str, problems: list[str]) -> list[TypeAccess]:
+    """Existing file types the role gets: type, access and optional paths. Only the form is checked here;
+    whether the type exists, is a file type and is safe to give is checked by generate."""
+    out: list[TypeAccess] = []
+    if not _expect(items, list, where, problems):
+        return out
+    seen: set[str] = set()
+    for i, t in enumerate(items):
+        w = f"{where}/{i}"
+        if not _expect(t, dict, w, problems):
+            continue
+        _keys(t, {"type", "access", "paths"}, {"type", "access"}, w, problems)
+        name, access, paths = t.get("type"), t.get("access"), t.get("paths", [])
+        if not isinstance(name, str) or not _TYPE.fullmatch(name) or len(name) > 64:
+            problems.append(f"{w}/type: {name!r}: an SELinux file type, for example postgresql_db_t (see ls -Z)")
+            continue
+        if name.startswith(RESERVED_PREFIX):
+            problems.append(f"{w}/type: {name} is one of selsudo's own types; give its path under files")
+            continue
+        if access not in ACCESS:
+            problems.append(f"{w}/access: must be one of {', '.join(ACCESS)}")
+        found: list[str] = []
+        if _expect(paths, list, f"{w}/paths", problems):
+            for j, p in enumerate(paths):
+                pw = f"{w}/paths/{j}"
+                if not isinstance(p, str) or not _LITERAL.fullmatch(p):
+                    problems.append(f"{pw}: {p!r}: a literal directory, for example /data/pgsql")
+                elif _has_dot_part(p):
+                    problems.append(f"{pw}: {p!r} contains '.' or '..'")
+                elif (p.rstrip("/") or "/") in found:
+                    problems.append(f"{pw}: {p} appears twice")
+                else:
+                    found.append(p.rstrip("/") or "/")
+        _once(name, seen, w, problems)
+        out.append(TypeAccess(name, access if isinstance(access, str) else "", tuple(found)))
+    return out
+
+
 def sudo_all_warnings(cfg: Config) -> list[str]:
     """One warning per role whose sudoers rule says ALL although it is not a full-root role."""
     return [f"roles/{r.name}: no commands list, so its sudoers rule allows ALL commands and only the SELinux "
@@ -452,7 +534,8 @@ def _role(rname: Any, r: Any, groups: dict[str, str], problems: list[str], warni
         problems.append(f"{w}: role names starting with {RESERVED_PREFIX} are reserved")
     if not _expect(r, dict, w, problems):
         return None
-    keys = {"group", "description", "files", "services", "full_root", "deny", "deny_types", "commands"}
+    keys = {"group", "description", "files", "services", "full_root", "deny", "deny_types", "commands",
+            "connect", "types"}
     _keys(r, keys, {"group"}, w, problems)
     group = r.get("group")
     if not isinstance(group, str) or not _GROUP.fullmatch(group):
@@ -478,7 +561,7 @@ def _role(rname: Any, r: Any, groups: dict[str, str], problems: list[str], warni
 
 def _full_root_role(rname: str, group: str, desc: str, r: dict, w: str, problems: list[str]) -> Role:
     """Everything apart from the deny paths and types: files and services would add nothing."""
-    for k in ("files", "services", "commands"):
+    for k in ("files", "services", "commands", "connect", "types"):
         if k in r:
             problems.append(f"{w}/{k}: a full_root role gets everything; list exceptions under deny")
     # A key left empty (null) is an error, like a missing list anywhere else.
@@ -499,6 +582,8 @@ def _allow_list_role(rname: str, group: str, desc: str, r: dict, w: str, problem
     role = Role(rname, group, desc,
                 _files(r.get("files", []), f"{w}/files", problems, warnings, force),
                 _services(r.get("services", []), f"{w}/services", problems))
+    role.connect = _connect(r.get("connect", []), f"{w}/connect", problems)
+    role.types = _types(r.get("types", []), f"{w}/types", problems)
     if "commands" in r:
         # An empty list is allowed: the role runs only the systemctl commands of its services.
         # An empty key (null) is not: it is too easily meant as "no list", which means ALL.
@@ -506,7 +591,7 @@ def _allow_list_role(rname: str, group: str, desc: str, r: dict, w: str, problem
         if not role.sudo_commands():
             problems.append(f"{w}/commands: the role may run no command; list at least one, or "
                             "give it services")
-    if not (role.files or role.services):
+    if not (role.files or role.services or role.connect or role.types):
         problems.append(f"{w}: the role grants nothing")
     return role
 

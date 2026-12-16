@@ -9,7 +9,16 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from selsudo import __version__
-from selsudo.model import FORCE_HINT, PROTECTED_PATHS, TREE_SUFFIX, Config, FileAccess, Role, Service
+from selsudo.model import (
+    FORCE_HINT,
+    NEEDED_TYPES,
+    PROTECTED_PATHS,
+    TREE_SUFFIX,
+    Config,
+    FileAccess,
+    Role,
+    Service,
+)
 
 LOGIN_MODULE = "selsudo_login"
 LOGIN_GUARD = "selsudo_login_guard"
@@ -54,6 +63,15 @@ SENSITIVE_TYPES = frozenset([
 _SENSITIVE_TYPE = re.compile(r".*(cert|_key|_keytab|_exec|_home|_home_dir|_secret)_t")
 
 
+# connect: in a role file. Per service: the types that must exist in the target policy, and the platform's
+# interfaces that give a client what it needs. Never write or create on the service's data: psql's history
+# file and the database share postgresql_db_t, so directory search is all a client gets there.
+CONNECT_RULES = {
+    "postgresql": (("postgresql_t", "postgresql_var_run_t", "postgresql_db_t"),
+                   ("postgresql_stream_connect({d})", "postgresql_search_db({d})")),
+}
+
+
 def sensitive_type(t: str) -> bool:
     return t in SENSITIVE_TYPES or _SENSITIVE_TYPE.fullmatch(t) is not None
 
@@ -72,7 +90,7 @@ FORBIDDEN_ROLES = ("unconfined_r", "sysadm_r", "secadm_r", "auditadm_r", "staff_
 class Lookup(Protocol):
     def type_of(self, path: str, is_dir: bool) -> str: ...
     def specific_below(self, base: str) -> list[str]: ...
-    def exists(self, kind: str, name: str) -> bool: ...     # kind: type | role | user
+    def exists(self, kind: str, name: str) -> bool: ...     # kind: type | role | user | file_type
 
 
 class SystemLookup:
@@ -88,7 +106,9 @@ class SystemLookup:
         self._handle = selinux.selabel_open(selinux.SELABEL_CTX_FILE, None, 0)
         pol = setools.SELinuxPolicy()
         self._names = {"type": {str(t) for t in pol.types()}, "role": {str(r) for r in pol.roles()},
-                       "user": {str(u) for u in pol.users()}}
+                       "user": {str(u) for u in pol.users()},
+                       "file_type": {str(t) for t in pol.types()
+                                     if "file_type" in {str(a) for a in t.attributes()}}}
         with open(self.FILE_CONTEXTS, encoding="utf-8", errors="replace") as f:
             self._fc = [ln.split()[0] for ln in f if ln.strip() and not ln.startswith("#")]
 
@@ -352,6 +372,84 @@ class _Planner:
                             f"allow {d} {t}:service {{ {' '.join(svc.allow)} }};"]))
         return blocks
 
+    def connect_blocks(self, role: Role) -> list[tuple[str, list[str]]]:
+        """Client access to the services of connect:, through the platform's interfaces."""
+        blocks = []
+        for i, name in enumerate(role.connect):
+            types, rules = CONNECT_RULES[name]
+            missing = [t for t in types if not self.lookup.exists("type", t)]
+            if missing:
+                self.errors.append(f"roles/{role.name}/connect/{i}: {name}: no type {', '.join(missing)} in the "
+                                   "target policy")
+                continue
+            self.notes.append(f"roles/{role.name}: connects to {name} as a client. What the role does once "
+                              f"connected is up to {name}'s own permissions, not SELinux.")
+            blocks.append((f"connect to {name} as a client", [r.format(d=role.domain) for r in rules]))
+        return blocks
+
+    def type_blocks(self, role: Role) -> list[tuple[str, list[str]]]:
+        """types: access to every file with an existing type, wherever it is, and search on the directories
+        above the paths the role file names for it. Nothing is relabeled."""
+        d, blocks, search = role.domain, [], set()
+        for i, ta in enumerate(role.types):
+            where, t = f"roles/{role.name}/types/{i}", ta.type
+            if not self.lookup.exists("type", t):
+                self.errors.append(f"{where}: no type {t} in the target policy")
+                continue
+            if not self.lookup.exists("file_type", t):
+                self.errors.append(f"{where}: {t} is not a file type (ls -Z shows the type of a file)")
+                continue
+            if t in GENERIC_TYPES or t in GENERIC_UNIT_TYPES:
+                # Not even with --force: the role would reach nearly everything, and etc_t would be denied by
+                # the role guard anyway. files: gives such a path a type of its own.
+                self.errors.append(f"{where}: {t} is shared by many unrelated files; give the role's paths "
+                                   "under files, where they get a type of their own")
+                continue
+            if t in NEEDED_TYPES:
+                # Never an application's own type, and not even with --force: write on sysfs_t or proc_t files
+                # tunes the kernel, manage on root_t changes /, locale_t is parsed by every root process.
+                self.errors.append(f"{where}: {t} is a system-wide type every process uses; a role may not be "
+                                   "given it")
+                continue
+            above = sorted({a for p in ta.paths for a in (self.lookup.type_of(x, True) for x in _ancestors(p))
+                            if sensitive_type(a)})
+            if above:
+                # Search only, but files never reaches below such directories either (/root, home directories).
+                msg = f"{where}: paths lie below directories of the type {', '.join(above)}"
+                if not self.cfg.force:
+                    self.errors.append(msg + FORCE_HINT)
+                    continue
+                self.warnings.append(f"{msg}; the role may search every such directory, accepted with --force.")
+            if sensitive_type(t):
+                msg = f"{where}: {t} covers secrets or code run by root elsewhere; a role may not be given it"
+                if not self.cfg.force:
+                    self.errors.append(msg + FORCE_HINT)
+                    continue
+                self.warnings.append(f"{where}: the role gets {ta.access} on every file with {t}, accepted "
+                                     "with --force.")
+            else:
+                self.notes.append(f"{t}: the role gets {ta.access} on every file with this type, wherever it is "
+                                  "and also when it is created later (semanage fcontext -l shows where it is "
+                                  "given today)")
+            self.required.add(t)
+            blocks.append((f"type {t} ({ta.access})",
+                           _access_rules(d, FileType("", True, t, False), ta.access)))
+            if not ta.paths:
+                self.notes.append(f"{t}: no paths given, so the role can only reach such files below "
+                                  "directories it may search already (its files paths)")
+            for p in ta.paths:
+                search |= {self.lookup.type_of(a, True) for a in _ancestors(p)}
+                here = self.lookup.type_of(p, True)
+                if here != t:
+                    self.notes.append(f"{p}: has the type {here} in this policy, not {t}; label it on the "
+                                      f"server (semanage fcontext -a -t {t} '{p}(/.*)?' and restorecon)")
+        search -= {x.name for x in self.types.values() if x.new}
+        self.required |= search
+        if search:
+            blocks.insert(0, ("search the directories above the types' paths",
+                              [f"allow {d} {s}:dir search_dir_perms;" for s in sorted(search)]))
+        return blocks
+
     def check_names(self, role: Role) -> None:
         for kind, name in (("type", role.domain), ("role", role.role), ("user", role.user)):
             if self.lookup.exists(kind, name):
@@ -580,7 +678,8 @@ def generate(cfg: Config, lookup: Lookup, target: str) -> tuple[dict[str, str], 
     roles = []
     for role in cfg.roles:
         p.check_names(role)
-        roles.append((role, p.file_blocks(role) + p.service_blocks(role) + p.deny_blocks(role)))
+        roles.append((role, p.file_blocks(role) + p.type_blocks(role) + p.service_blocks(role)
+                      + p.connect_blocks(role) + p.deny_blocks(role)))
     if p.errors:
         raise GenerateError("\n".join(p.errors))
 
@@ -621,7 +720,8 @@ def _check_file(cfg: Config, p: _Planner, target: str, src: str) -> str:
         "module": cfg.module,
         "source": src,
         "roles": [{"name": r.name, "role": r.role, "domain": r.domain, "user": r.user, "group": r.group,
-                   "full_root": r.full_root, "commands": r.sudo_commands(),
+                   "full_root": r.full_root, "commands": r.sudo_commands(), "connect": r.connect,
+                   "types": [{"type": ta.type, "access": ta.access, "paths": list(ta.paths)} for ta in r.types],
                    "sudoers": r.sudoers(cfg.module)} for r in cfg.roles],
         "labels": [{"path": ft.base, "tree": ft.is_tree, "type": ft.name, "new": ft.new}
                    for ft in p.types.values()]

@@ -144,3 +144,87 @@ def test_full_root_compiles_and_links(tmp_path):
     assert list(setools.TERuleQuery(pol, ruletype=["allow"], source="ops_t", target="shadow_t",
                                     tclass=["file"], perms={"read"}).results())
     assert any("selsudo_deny_domain" in str(c) for c in pol.constraints())
+
+
+CONNECT = """\
+name: db
+roles:
+  dbadmin:
+    group: dbadmins
+    services:
+      - {unit: postgresql.service, allow: [start, stop, reload, status]}
+    connect: [postgresql]
+"""
+
+
+def test_connect_compiles_and_links(tmp_path):
+    """connect: postgresql gives the platform's client interfaces: connect to the server's socket and
+    search its home directory, and nothing to write in the database's files."""
+    import setools
+
+    rolefile = tmp_path / "db.yaml"
+    rolefile.write_text(CONNECT)
+    out = tmp_path / "out"
+    assert main(["generate", str(rolefile), "-o", str(out)]) == 0
+    (target,) = list(out.iterdir())
+    p = target / "policy"
+    subprocess.run(["semodule", "-n", "-i", str(p / "selsudo_login.pp"), str(p / "selsudo_login_guard.cil"),
+                    str(p / "selsudo_role_guard.cil"), str(p / "selsudo_db.pp")], check=True, capture_output=True)
+    pol = setools.SELinuxPolicy("/etc/selinux/targeted/policy/policy."
+                                + str(max(int(x.name.split(".")[1])
+                                          for x in Path("/etc/selinux/targeted/policy").glob("policy.*"))))
+    if not any(str(t) == "dbadmin_t" for t in pol.types()):
+        pytest.skip("the policy file was not rebuilt by semodule -n in this container")
+
+    def allowed(target_type, tclass, perm):
+        return list(setools.TERuleQuery(pol, ruletype=["allow"], source="dbadmin_t", target=target_type,
+                                        tclass=[tclass], perms={perm}).results())
+
+    assert allowed("postgresql_t", "unix_stream_socket", "connectto")
+    assert allowed("postgresql_var_run_t", "sock_file", "write")
+    assert allowed("postgresql_db_t", "dir", "search")
+    assert not allowed("postgresql_db_t", "file", "write")
+    assert not allowed("postgresql_db_t", "file", "read")
+    assert not allowed("postgresql_db_t", "dir", "add_name")
+
+
+TYPES = """\
+name: dbfiles
+roles:
+  dbfiles:
+    group: dbfiles
+    types:
+      - {type: postgresql_db_t, access: manage, paths: [/data/pgsql]}
+"""
+
+
+def test_types_compile_and_link(tmp_path):
+    """types: gives the type itself, as a tree, and search on the directories above its paths; a
+    neighbouring database type gets nothing."""
+    import setools
+
+    rolefile = tmp_path / "dbfiles.yaml"
+    rolefile.write_text(TYPES)
+    out = tmp_path / "out"
+    assert main(["generate", str(rolefile), "-o", str(out)]) == 0
+    (target,) = list(out.iterdir())
+    p = target / "policy"
+    subprocess.run(["semodule", "-n", "-i", str(p / "selsudo_login.pp"), str(p / "selsudo_login_guard.cil"),
+                    str(p / "selsudo_role_guard.cil"), str(p / "selsudo_dbfiles.pp")], check=True,
+                   capture_output=True)
+    pol = setools.SELinuxPolicy("/etc/selinux/targeted/policy/policy."
+                                + str(max(int(x.name.split(".")[1])
+                                          for x in Path("/etc/selinux/targeted/policy").glob("policy.*"))))
+    if not any(str(t) == "dbfiles_t" for t in pol.types()):
+        pytest.skip("the policy file was not rebuilt by semodule -n in this container")
+
+    def allowed(target_type, tclass, perm):
+        return list(setools.TERuleQuery(pol, ruletype=["allow"], source="dbfiles_t", target=target_type,
+                                        tclass=[tclass], perms={perm}).results())
+
+    assert allowed("postgresql_db_t", "file", "write")
+    assert allowed("postgresql_db_t", "dir", "add_name")
+    assert allowed("root_t", "dir", "search")
+    assert allowed("default_t", "dir", "search")
+    assert not allowed("default_t", "dir", "read")
+    assert not allowed("mysqld_db_t", "file", "read")

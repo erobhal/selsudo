@@ -1,3 +1,3 @@
 """selsudo: simple SELinux admin roles for sudo, mapped per group."""
 
-__version__ = "0.8.2"
+__version__ = "0.9.0"

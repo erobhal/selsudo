@@ -82,6 +82,7 @@ roles:
       - {path: "/var/log/webshop(/.*)?", access: read}
     services:
       - {unit: webshop.service, allow: [start, stop, reload, status]}
+    connect: [postgresql]            # use a service as a client (optional)
     commands:                        # what members may run through sudo
       - /usr/bin/less
       - /usr/bin/vi
@@ -127,10 +128,18 @@ def help_page(group_hint: str = GROUP_HINT) -> str:
         "<code>reload</code>, <code>status</code>, <code>enable</code>, <code>disable</code>.</p>"
         "<p><code>commands</code> lists the programs members may run through sudo, with fixed arguments if "
         "you like (<code>*</code> matches anything). The <code>systemctl</code> commands of the services are "
-        "added by themselves (<code>restart</code> too, when both start and stop are allowed). Without "
+        "added by themselves (<code>restart</code> too, when both start and stop are allowed), each also with <code>--no-ask-password</code>, "
+        "which spares members a misleading Permission denied. Without "
         "<code>commands</code> sudo allows every command, only SELinux limits the role, the build warns, and "
         "a role with services can then enable or disable any service on the server. Programs that can start "
         "a shell (<code>vi</code>, <code>less</code>) give one, but still inside the role.</p>"
+        "<p><code>connect</code> lets the role use a service as a client, by name: today "
+        "<code>postgresql</code> (its socket, never the database's files).</p>"
+        "<p><code>types</code> gives files of an existing SELinux type as they are, wherever they are, for "
+        "example <code>{type: postgresql_db_t, access: manage, paths: [/data/pgsql]}</code>. The role gets "
+        "every file of that type on the server. <code>paths</code> only lets it reach them; nothing is "
+        "relabeled. Generic and system-wide types such as <code>etc_t</code> or <code>root_t</code> are refused: give the path under "
+        "<code>files</code>.</p>"
         f"<pre>{e(HELP_FILES)}</pre>"
         "<h3>Everything except what is listed: full root</h3>"
         "<p>Exclusions work only here, under <code>deny</code> (paths) and <code>deny_types</code> (SELinux "

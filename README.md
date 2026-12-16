@@ -107,12 +107,16 @@ python3 -m venv .venv
 
 ```
 group devadmins (LDAP/IdM or local)
-  ├── sudoers:  Cmnd_Alias SELSUDO_DEV_DEVADMIN = /usr/bin/systemctl start devapp.service, /usr/bin/vi, ...
+  ├── sudoers:  Defaults:%devadmins role=devadmin_r, type=devadmin_t
+  │             Cmnd_Alias SELSUDO_DEV_DEVADMIN = /usr/bin/systemctl start devapp.service, /usr/bin/vi, ...
   │             %devadmins ALL=(root) ROLE=devadmin_r TYPE=devadmin_t SELSUDO_DEV_DEVADMIN
   └── SELinux:  semanage login -a -s devadmin_u %devadmins
 ```
 
 A full-root role, or a role without a `commands` list, gets `ALL` as its command list instead.
+
+The `Defaults` line makes every sudo rule of the group's members run in the role, not only selsudo's own:
+see [Other sudo rules of role members](#other-sudo-rules-of-role-members).
 
 New members are confined from their next login. When someone leaves the group, they lose both the sudo rule and
 the mapping. Nothing on the server has to keep track of this, since Puppet only deploys static files.
@@ -130,18 +134,46 @@ roles:
       - {path: "/var/log/myapp(/.*)?", access: read}
     services:
       - {unit: myapp.service, allow: [start, stop, reload, status]}   # also enable, disable
+    connect: [postgresql]        # use a service as a client (optional)
     commands:                    # what members may run through sudo
       - /usr/bin/vi
       - /usr/bin/less
       - /usr/bin/tail -n 200 /var/log/myapp/*
 ```
 
+- `connect` lists services the role may use as a client, by name. selsudo knows `postgresql`: connect to
+  the server through its Unix socket and search `postgresql_db_t` directories, with the platform's own interfaces
+  (`postgresql_stream_connect`, `postgresql_search_db`). It never gives the database's files: `psql` may warn
+  that it cannot save its history. What a member does once connected is up to the database's own
+  permissions (section 6). Other names are refused; tell us which service you need.
+
+- `types` gives the role files of an existing SELinux type as they are, wherever they are, without relabeling:
+
+  ```yaml
+      types:
+        - {type: postgresql_db_t, access: manage, paths: [/data/pgsql]}   # read | append | manage
+  ```
+
+  Use it for files outside the application directories (a database on `/data/pgsql`), or to name a type
+  rather than a path. Access is always to the whole type: its directories, files and links, everywhere, also
+  files made later (`semanage fcontext -l` shows where it is given). `paths` is optional and only lets the
+  role search the directories above those paths (`/` and `/data` here); nothing there is relabeled. Label the
+  path on the server yourself if it is new (`semanage fcontext -a -t postgresql_db_t '/data/pgsql(/.*)?'`,
+  then `restorecon -R /data/pgsql`); `generate` notes it when the path has another type in the policy.
+  Refused: types that do not exist or are not file types, generic types (`etc_t`, `var_t`, `default_t`, ...;
+  give the path under `files` instead, where it gets a type of its own), system-wide types (`root_t`, `proc_t`,
+  `sysfs_t`, `locale_t`, ...), selsudo's own types, and, unless `--force`, the sensitive types `files` refuses
+  too and `paths` below sensitive directories (`/root`, home directories). `manage` on a service's own type, as here, is that
+  service's data.
+
 - `commands` becomes the command list of the role's sudoers rule (a `Cmnd_Alias`). Each entry is an
   absolute program path, optionally with fixed arguments; `*` and `?` match as in sudoers. Characters
   sudoers gives a meaning of its own (`, : = \ # " !`) are refused.
 - The `systemctl` commands of `services` are added automatically, with and without `.service`:
   `systemctl start myapp.service` and `systemctl start myapp`, plus `restart` when both `start` and `stop`
-  are allowed. A role with services and nothing else may write `commands: []`.
+  are allowed. Each also with `--no-ask-password`: without it `systemctl` starts its password agent,
+  which the role may not run (it could capture passphrases), and prints `Permission denied` although the
+  action succeeded. Members who type `sudo systemctl --no-ask-password reload myapp` see no error. A role with services and nothing else may write `commands: []`.
 - A list key left empty (`commands:`, `deny:` and the like, which YAML reads as null) is an error, not an
   empty list: an empty `commands:` could easily be meant as "no list", which would mean `ALL`.
 - Without `commands` the rule allows `ALL`, and `generate` warns: SELinux is then the
@@ -224,6 +256,33 @@ every file of those types, wherever the file is and whenever it was created:
   device types, ...) are refused. A type that does not exist in the target policy stops `generate`.
 - `deny` and `deny_types` may be used together; a full-root role needs at least one of them.
 
+### Other sudo rules of role members
+
+Members of a role group often have sudo rules that selsudo did not write: your own files in
+`/etc/sudoers.d`, rules in LDAP, rules of other groups they are in. selsudo makes no assumptions about them.
+Its `Defaults:%group role=<role>_r, type=<role>_t` line makes every one of them run in the member's role. Before
+0.9.0 they ran in the login domain, which sudo may not enter, so members lost them without a word.
+
+What happens to such rules when you map a group:
+
+| Rule (examples) | Role with `files`/`services` | Full-root role |
+|---|---|---|
+| `%dbadmins ALL=(postgres) ALL` | Runs as `postgres` in the role domain. What the role does not allow is denied, with an AVC in the audit log | Runs as `postgres` in the full-root domain |
+| `%dbadmins ALL=(root) /usr/bin/systemctl * postgresql` | Runs as root in the role domain: a rule broader than the role is narrowed by it (`systemctl edit` is denied) | Runs; no more than selsudo's own `ALL` rule already gives |
+| A rule of another group the member is in (`%operators ...`) | Runs in the member's role domain, so it may do less than before the mapping. Widen the role, or accept what it denies | Runs in the full-root domain |
+| A rule with `NOPASSWD` | Runs without a password, in the role domain | A way into the full-root domain without a password. Decide whether you want that |
+| A rule with `ROLE=` of its own | Its own `ROLE=` wins | Its own `ROLE=` wins |
+
+- The boundary is the SELinux role selsudo deploys. Rules you keep beside selsudo's are ways into it; they
+  cannot take a member out of it (`sudo -r`/`-t` only reach the roles the SELinux user holds).
+- `sudo -u <account>` runs as that account in the role domain. The domain's capabilities do not help a
+  non-root account: a capability needs both the policy and the process to hold it.
+- sudo uses the last `Defaults` line that matches. A person in two role groups is already a documented gap
+  (section 6); with two `Defaults` lines the roles may disagree, and the commands fail (closed).
+- `check` reports a role group without its `Defaults` line as an ERROR.
+- A denial that leaves no AVC is probably a `dontaudit` rule of the base policy. While you look into it, log
+  them too with `semodule -DB`, and turn that off again with `semodule -B`.
+
 ## 3. Generate
 
 In a build container for the target (the image from `build/Dockerfile`):
@@ -244,7 +303,7 @@ OUT=out tools/remote.sh el9 "selsudo generate examples/myapp.yaml"   # from a wo
 | `policy/selsudo_<name>.pp` | The roles of this file and their SELinux users |
 | `contexts/users/<role>_u` | Login contexts for each role's SELinux user |
 | `semanage/selsudo_<name>.logins` | The group mappings, for `semanage import -f` when deploying without Puppet |
-| `sudoers/selsudo_<name>` | One rule per role (with its command alias), for deploying without Puppet (the Puppet module writes the same lines from the check file) |
+| `sudoers/selsudo_<name>` | One `Defaults` line and one rule per role (with its command alias), for deploying without Puppet (the Puppet module writes the same lines from the check file) |
 | `check/selsudo_<name>.json` | What `check` compares against, and the paths to relabel |
 
 **Across role files.** `generate` only sees one role file at a time. `selsudo lint` reads all of them and
@@ -396,9 +455,13 @@ sudoers rules last; remove in the reverse order, sudoers first. The commands are
 
 ### Editing role files in a browser (`selsudo web`)
 
-`selsudo web` lets you edit role files in a browser. It writes to git, so changes follow the same path as hand
-edits: review, merge, CI (`selsudo lint`, `selsudo generate`) and then Puppet. Point it at a clone of your role
-file repository. Nothing else should use that clone, and it needs permission to push to `origin`:
+`selsudo web` lets you edit role files in a browser. It is optional: nothing else in selsudo needs it, and
+role files edited directly in git take the same path. Run it on your administration host, next to the clone of
+the role file repository, not on the servers the roles are for.
+
+It writes to git, so changes follow the same path as hand edits: review, merge, CI (`selsudo lint`,
+`selsudo generate`) and then Puppet. Point it at a clone of your role file repository. Nothing else should
+use that clone, and it needs permission to push to `origin`:
 
 ```bash
 git clone git@gitlab.example:infra/control.git /var/lib/selsudo-web/control
@@ -448,6 +511,8 @@ It changes nothing. It reports (exit code 1 on any ERROR):
 - any SELinux user holding a selsudo role and an admin role (`unconfined_r`, `sysadm_r`, ...);
 - sudoers rules with `ROLE=` for anything that is not a mapped selsudo group, as an ERROR: that is
   unrestricted root (it follows `@include` and `@includedir` like sudo);
+- a role group without its `Defaults:%group role=..., type=...` line, as an ERROR (members' sudo rules
+  without `ROLE=` are denied), and another `Defaults` line for the group with a different role, as a WARN;
 - a mapping to a selsudo SELinux user that no role file asks for (a renamed group, a removed role);
 - members of a role group mapped individually to something else, or members of several role groups;
 - a path whose file context rule on the server differs from the build's (another module decides it),
@@ -470,6 +535,8 @@ It changes nothing. It reports (exit code 1 on any ERROR):
 | A `selinux_login` purge declared before `selsudo::login`, with a role file deleted from the code | For the rest of that run, its mapping may go before its sudoers rule | Set role files absent instead of deleting them |
 | A unit file relabeled without `systemctl daemon-reload` (the Puppet module does not run it) | The role is denied `systemctl start/stop` until the next reload; `check` does not report it | Reload as in section 4 |
 | A role with `services` runs `systemctl enable` or `disable` on any unit | systemd checks SELinux for start and stop, but not for enabling or disabling unit files (only polkit, which root passes; systemd 252 and 257). The role can switch any installed service on or off at boot, `sshd` included. Not tested: enabling a unit file the role wrote itself, which would be root outside the role. `check` does not see it | A `commands` list lets sudo run `systemctl enable` only for the role's own units. It holds only while the list has no program that starts a shell (`vi`, `less`, `bash`, ...): from that shell the role's domain runs `systemctl` itself. Otherwise give `services` only to people who would be trusted with that, and manage the enabled state of important services in Puppet (`service { 'sshd': enable => true }`) |
+| A role with `connect: [postgresql]` whose members may `sudo -u postgres` | They are the database's superuser. `COPY ... TO PROGRAM` and similar run commands in the database server's domain (`postgresql_t`), not in the role | The same as without selsudo. Give members a database account of their own with the rights they need, rather than `sudo -u postgres` |
+| Sudo rules of role members that selsudo did not write | They run in the role (section 2, Other sudo rules). A `NOPASSWD` rule of a full-root group is a way into full root without a password | Your choice; review them when you map a group |
 | A role that may control a service whose unit runs code from the role's files | The role can run code as that service | Inherent in administering the application: keep such roles narrow |
 | A full-root role (`full_root`) | Root apart from its deny paths, and it can still reach them other ways: start a command outside the role (`systemd-run`, a cron job, a service it writes), read the raw disk, load a kernel module. Each leaves a trace (audit log, unit, job), and plain sudo would give the paths away without one | Use `files` roles where you can; full root with exceptions for those who need root anyway. Keep the deny list to what matters most |
 | A role file built with `generate --force` | The role gets what the refusal was about, often root outside the role (`/etc/shadow`: password hashes; `/etc(/.*)?`: every root-only file in `/etc`). The flag applies to every warning of the run, and nothing in the role file shows it | Read the WARNING lines at every build; `check` reports each forced exception on the server. Do not make `--force` the default in a publishing script |

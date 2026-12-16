@@ -2,7 +2,29 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-15
+
+### Changed
+
+- Each role group gets a `Defaults:%group role=<role>_r, type=<role>_t` line next to its rule. Every sudo rule
+  of its members now runs in the role, also rules selsudo did not write (your own files, LDAP, other groups).
+  Before, such rules ran in the login domain, which the login guard keeps sudo out of, so members silently
+  lost them, `sudo -u postgres` included. The Puppet module writes the line from the check file; with
+  `manage_sudoers => false`, add it yourself. README section 2, "Other sudo rules of role members", lists
+  what changes for such rules.
+
+### Added
+
+- `connect:` in a role file: services the role may use as a client. The first is `postgresql` (its Unix
+  socket and search in `postgresql_db_t` directories, through the platform's interfaces; never the database's files).
+- `types:` in a role file: files of an existing SELinux type as they are, wherever they are (`/data/pgsql`),
+  with `read`, `append` or `manage`. Optional `paths` give search on the directories above them; nothing is
+  relabeled. Generic and system-wide types are refused, sensitive ones unless `--force`.
+- The `systemctl` commands of a role's services are also listed with `--no-ask-password`. Without it
+  `systemctl` prints `Permission denied` from its password agent, which the role is denied, although the
+  action succeeds (found in the lab on 2026-12-15).
+- `check` reports a role group without its `Defaults` line as an ERROR, and another `Defaults` line for the
+  group with a different role as a WARN.
 
 ## [0.8.2] - 2026-12-14
 

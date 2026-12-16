@@ -6,10 +6,12 @@ from selsudo.check import (
     Facts,
     evaluate,
     off_args,
+    parse_defaults,
     parse_selinux_config,
     parse_semanage_logins,
     parse_semanage_users,
     read_enforce,
+    sudoers_defaults_lines,
     sudoers_files,
     sudoers_role_lines,
 )
@@ -33,6 +35,8 @@ def healthy(**kw):
         enforce="enforcing",
         config_modes=["enforcing"],
         permissive={"dhcpc_hook_t", "bootupd_t"},  # builtin permissive types, not selsudo's
+        sudoers_defaults=[("/etc/selsudo/sudoers.d/selsudo_myapp_appadmin_myapp_admins",
+                           "Defaults:%myapp-admins role=appadmin_r, type=appadmin_t")],
     )
     for k, v in kw.items():
         setattr(f, k, v)
@@ -270,3 +274,42 @@ def test_unusable_check_file_is_an_error_line(tmp_path, capsys, content):
 def test_missing_check_file_is_an_error_line(tmp_path, capsys):
     assert check_module.main([str(tmp_path / "nosuch.json")]) == 1
     assert capsys.readouterr().out.startswith("ERROR ")
+
+
+# The group's Defaults line (0.9.0): every sudo rule of the members runs in the role.
+
+def test_missing_defaults_line_is_an_error():
+    out = levels(healthy(sudoers_defaults=[]))
+    assert [lv for lv, m in out if "Defaults:%myapp-admins" in m] == ["ERROR"]
+    assert any("without ROLE= are denied" in m for _, m in out)
+
+
+def test_defaults_line_for_another_role_is_reported():
+    lines = [("a", "Defaults:%myapp-admins role=appadmin_r, type=appadmin_t"),
+             ("b", "Defaults:%myapp-admins role=other_r, type=other_t")]
+    out = levels(healthy(sudoers_defaults=lines))
+    assert [(lv, m.split(":")[0]) for lv, m in out] == [("WARN", "b")]
+
+
+def test_defaults_not_read_reports_nothing():
+    out = evaluate([CFG], healthy(sudoers_defaults=None))
+    assert not any("Defaults" in m or "runs in appadmin_t" in m for _, m in out)
+
+
+def test_defaults_parsers():
+    text = ("Defaults env_reset\nDefaults:%a role=a_r, type=a_t\n# Defaults:%c role=c_r\n"
+            "Defaults:%b,bob \\\n  type=b_t, !requiretty\nDefaults:alice timestamp_timeout=0\n")
+    lines = sudoers_defaults_lines("f", text)
+    assert [ln for _, ln in lines] == ["Defaults:%a role=a_r, type=a_t", "Defaults:%b,bob    type=b_t, !requiretty"]
+    assert parse_defaults(lines[0][1]) == (["%a"], {"role": "a_r", "type": "a_t"})
+    assert parse_defaults(lines[1][1]) == (["%b", "bob"], {"type": "b_t"})
+
+
+def test_generated_defaults_line_satisfies_check():
+    # What generate writes is what check looks for.
+    from selsudo.model import from_dict
+    r = from_dict({"name": "myapp", "roles": {"appadmin": {
+        "group": "myapp-admins", "files": [{"path": "/etc/myapp(/.*)?", "access": "read"}]}}}).roles[0]
+    text = r.sudoers("selsudo_myapp")
+    out = levels(healthy(sudoers_defaults=sudoers_defaults_lines("f", text)))
+    assert out == []
