@@ -2103,6 +2103,250 @@ User bob may run the following commands on web01:
 As `bob`, `sudo systemctl restart nginx` restarted nginx with no AVC records, and `sudo id` was refused by sudo
 (`command not allowed` in `/var/log/secure`).
 
+### Step 10: A second role: dbadmins on db01
+
+*Tested in the lab on 2026-12-14 (selsudo 0.8.2) and 2026-12-15 (selsudo 0.9.0). Items 1–8 below are the first
+round; [With selsudo 0.9.0](#with-selsudo-090) is what changed after it.*
+
+**Why.** The dbadmins' sudo rule today is:
+
+```text
+%dbadmins DBSERVERS=(postgres) ALL
+%dbadmins DBSERVERS=(root) POSTGRES      # Cmnd_Alias POSTGRES = /usr/bin/systemctl * postgresql
+```
+
+It has two parts, and selsudo treats them differently:
+
+| Part | What it really gives | With selsudo |
+|---|---|---|
+| `(root) systemctl * postgresql` | `*` matches any arguments: `systemctl edit postgresql` opens an editor as root, and from there a root shell | A role that may only start, stop, reload and show PostgreSQL |
+| `(postgres) ALL` | Everything the `postgres` account may do: the database and its files in `/data/pgsql`. Not root | Stays an ordinary sudo rule. A selsudo role always runs as root |
+
+The role also shows roles chosen per server. `grace` is in both `webadmins` and `dbadmins`. `web01` has only the
+web role and `db01` only the db role, so each server maps one of her groups.
+
+**One thing to find out.** Once `dbadmins` are mapped, their logins on `db01` run in `selsudo_login_t`, and the
+login guard keeps sudo from running anything in that domain. Whether `sudo -u postgres` still works then is the
+question item 8 answers.
+
+**Do this.**
+
+1. On `admin01`, as yourself, start a branch in the role repository and write the role file:
+
+   ```bash
+   cd ~/prodlab-selsudo
+   git switch main
+   git pull
+   git switch -c dbadmins
+   cat > roles/db.yaml <<'EOF'
+   # PostgreSQL on the database servers. Replaces the root part of the sudo rule for %dbadmins;
+   # (postgres) ALL stays an ordinary sudo rule.
+   name: db
+   roles:
+     dbadmin:
+       group: dbadmins
+       description: Starts, stops and reloads PostgreSQL
+       services:
+         - {unit: postgresql.service, allow: [start, stop, reload, status]}
+       commands: []
+   EOF
+   ```
+
+   `commands: []` means the role runs only the `systemctl` commands of its service. Without the key the rule
+   would say `ALL`.
+
+2. Generate both role files for both releases. `generate` takes one role file at a time:
+
+   ```bash
+   cd ~/selsudo
+   rm -rf out site-roles
+   cp -r ~/prodlab-selsudo/roles site-roles
+   SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el9 \
+       "selsudo generate --target el9 site-roles/web.yaml && selsudo generate --target el9 site-roles/db.yaml && selsudo lint --check out/el9/check site-roles/*.yaml"
+   SELSUDO_DOCKER="sudo docker" OUT=out tools/remote.sh el10 \
+       "selsudo generate --target el10 site-roles/web.yaml && selsudo generate --target el10 site-roles/db.yaml && selsudo lint --check out/el10/check --roles-list out/roles.list site-roles/*.yaml"
+   ```
+
+3. Copy the result to the role repository and look at what changed before you commit:
+
+   ```bash
+   rm -rf ~/prodlab-selsudo/out
+   cp -r out ~/prodlab-selsudo/out
+   cd ~/prodlab-selsudo
+   git add -A
+   git status --short
+   ```
+
+   Only new files (`A`) for `db`, and `out/roles.list` changed (`M`). No web file may change: the build is
+   reproducible, so the web role comes out byte for byte the same. Then:
+
+   ```bash
+   git commit -m "dbadmins: PostgreSQL service role, replaces the root part of the sudo rule"
+   git push -u origin dbadmins
+   ```
+
+4. Review and merge as in step 6, with the pull request
+   `https://github.com/example-org/prodlab-selsudo/pull/new/dbadmins`. What to look for:
+
+   | Question | Where to look | Expected |
+   |---|---|---|
+   | What the role gives | `roles/db.yaml` | The PostgreSQL service only |
+   | The sudo commands | `out/el10/sudoers/selsudo_db` | `systemctl start/stop/restart/reload/status` for `postgresql.service` and `postgresql`, nothing else |
+   | Forced, relabeled | `"forced"`, `"relabel"` and `"labels"` in `out/el10/check/selsudo_db.json` | `[]` for all three: the role names no files |
+   | What the policy allows | `out/el10/policy/selsudo_db.te`, the lines near the end | `start stop reload status` on `postgresql_unit_file_t`, the type of `postgresql.service` |
+   | Nothing else changed | *Files changed* | 18 new files (`roles/db.yaml` and `selsudo_db` per release) and `out/roles.list`; no web file |
+
+   In the lab the sudoers rule was the same for `el9` and `el10`, and `out/roles.list` became `db present` and
+   `web present`.
+
+   Then, on `admin01`: `git switch main`, `git pull`, `git branch -d dbadmins`, `git push origin --delete dbadmins`.
+
+5. Copy the output to the control repository as in step 7, *Later role changes*, straight to `production`. It
+   changes no server: no server has the db role yet.
+
+6. Take a snapshot of `db01`. In the example environment, on the Docker host:
+
+   ```bash
+   docker stop prodlab-db01
+   docker run --rm --entrypoint qemu-img -v prodlab-db01-disk:/vm prodlab/vm snapshot -c fore-selsudo /vm/disk.qcow2
+   docker start prodlab-db01
+   ```
+
+7. Give `db01` the role, in `hiera/nodes/db01.example.com.yaml`, on a branch:
+
+   ```yaml
+   # selsudo role files on this server (profile::selsudo).
+   profile::selsudo::roles:
+     db: present
+   ```
+
+   Run it with `--noop` on `db01` (branch `selsudo-db`, environment `selsudo_db`):
+
+   ```bash
+   sudo /opt/puppetlabs/bin/puppet agent -t --noop --environment selsudo_db
+   ```
+
+   In the lab, 25 resources were listed, all of them selsudo's or `puppet-selinux`'s: the files below
+   `/etc/selsudo` and `/usr/share/selinux/selsudo`, the modules `selsudo_login`, `selsudo_db` and the three
+   guards, `dbadmin_u`'s contexts file, `Selinux_login[%dbadmins]` and the sudoers file
+   `selsudo_db_dbadmin_dbadmins`. Nothing of PostgreSQL or the old sudo rules.
+
+   Merge, and run Puppet on `db01` twice (the second run changes nothing). Leave the old rule for now.
+
+8. Log in as a member, `carol`, with a new login, and try both parts of the old rule:
+
+   ```bash
+   ssh carol@db01
+   id -Z                                              # dbadmin_u:..., not unconfined_u
+   sudo -l                                            # the role's rule, with ROLE=dbadmin_r, comes last
+   sudo systemctl reload postgresql                   # the role
+   sudo -u postgres psql -c 'select current_user'     # the question: does the postgres part still work?
+   ```
+
+**Result in the lab (2026-12-14).** The role works, and the postgres part of the old rule does not:
+
+| Command as `carol` | Result |
+|---|---|
+| `sudo systemctl reload postgresql` | Reloaded. One harmless denial: systemctl may not start `systemd-tty-ask-password-agent` |
+| `sudo systemctl status postgresql --no-pager` | Refused by sudo: the role's command list has `status postgresql` with no further arguments |
+| `sudo -u postgres psql -c 'select current_user'` | `unable to execute /bin/psql: Permission denied` |
+| `sudo -u postgres id -Z` | The same |
+
+```text
+avc:  denied  { transition } for  comm="sudo" path="/usr/bin/psql" scontext=dbadmin_u:selsudo_login_r:selsudo_login_sudo_t tcontext=dbadmin_u:selsudo_login_r:selsudo_login_t tclass=process
+```
+
+A rule without `ROLE=` runs the command in the login domain, and the login guard keeps sudo from entering it,
+whatever the target user. So a group that gets a selsudo role loses every sudo rule to another account than
+root. The base policy does not let the login domain connect to PostgreSQL's socket either (only `user_t`,
+`staff_t` and `sysadm_t` may, with `selinuxuser_postgresql_connect_enabled`), so personal database accounts
+are no way around it with 0.8.2. selsudo 0.9.0 answers it, below.
+
+#### With selsudo 0.9.0
+
+**What changed.** selsudo 0.9.0 writes one line first in every role's sudoers file:
+
+```text
+Defaults:%dbadmins role=dbadmin_r, type=dbadmin_t
+```
+
+Every sudo rule of the group's members now runs in the role's domain, not only selsudo's own rule: also
+`(postgres) ALL`, the old `systemctl * postgresql` rule while it is left, and any rule you add yourself. A rule
+without `ROLE=` no longer meets the login guard. It gets what the role allows, and nothing more. The README of
+selsudo, *Other sudo rules of role members*, has the full table. `selsudo check` reports an ERROR when the group's
+Defaults line is missing on the server.
+
+For the `postgres` part, the role then needs what `psql` and the database files need. Two new keys in the role
+file give it:
+
+```yaml
+name: db
+roles:
+  dbadmin:
+    group: dbadmins
+    description: Starts, stops and reloads PostgreSQL; the database as postgres
+    services:
+      - {unit: postgresql.service, allow: [start, stop, reload, status]}
+    commands: []
+    connect: [postgresql]          # psql may connect to the server's socket
+    types:                         # the database files, where they already are
+      - {type: postgresql_db_t, access: manage, paths: [/data/pgsql]}
+```
+
+| Key | What it gives | What to know |
+|---|---|---|
+| `connect: [postgresql]` | Connecting to PostgreSQL's socket | Not the database files |
+| `types:` | Every file with the type `postgresql_db_t` on the server, here with `manage` | Nothing is relabeled. `paths` only gives `search` on the directories above, so `/data/pgsql` may lie outside the paths `files:` accepts. The whole database is about what `(postgres) ALL` gave before selsudo |
+
+Leave out `types:` if the members should reach the database only as a client. Then file editing as `postgres` is
+stopped, and the old `(postgres) ALL` becomes narrower than before.
+
+**Do this.** The same way as an update of selsudo (*Updating selsudo* below), with the role file change in the
+same branch:
+
+1. On `admin01`, fetch selsudo 0.9.0 (`git fetch --tags && git checkout v0.9.0`).
+2. Take a snapshot of `db01` and `web01` (item 6). `web01` changes too: the web role gets its own Defaults line.
+3. In the role repository, on a branch, add `connect` and `types` to `roles/db.yaml`, generate both role files for
+   both releases (item 2) and copy `out` (item 3). `git status` shows every generated file changed (the version)
+   and `roles/db.yaml`; no new files.
+4. Review the pull request:
+
+   | Question | Where to look | Expected |
+   |---|---|---|
+   | Defaults line | `out/el10/sudoers/selsudo_db` and `selsudo_web` | `Defaults:%dbadmins role=dbadmin_r, type=dbadmin_t` first, and the same for `webadmins` |
+   | Client access | `out/el10/policy/selsudo_db.te`, near the end | `postgresql_stream_connect(dbadmin_t)` and `postgresql_search_db(dbadmin_t)` |
+   | The file type | the same file | `# type postgresql_db_t (manage)`, the `manage_*_pattern` lines, `search` on `root_t` and `default_t` (`/` and `/data`) |
+   | Nothing relabeled | `"relabel"` and `"labels"` in `out/el10/check/selsudo_db.json` | `[]` |
+   | The web role | `selsudo_web.te` in the diff | Only the version lines |
+
+5. Copy to the control repository (step 7, *Later role changes*), run Puppet with `--noop` on `db01` and `web01`,
+   then for real, twice.
+
+**Result in the lab (2026-12-15).** Puppet changed 7 files per server, all of them selsudo's (the role's module,
+`selsudo_login`, the three guards, the check file and the role's sudoers file), and the second run nothing.
+`visudo -c` was clean. Then, with new logins:
+
+| Command | Result |
+|---|---|
+| `carol` on `db01`: `id -Z` | `dbadmin_u:selsudo_login_r:selsudo_login_t`, as before |
+| `sudo -u postgres id -Z` | `dbadmin_u:dbadmin_r:dbadmin_t` |
+| `sudo -u postgres psql -c 'select current_user'` | `postgres`. One denial: `read` on `/etc/nsswitch.conf` (`etc_t`), on purpose; harmless |
+| `sudo -u postgres ls -Z /data/pgsql`, `head pg_hba.conf`, a new file and `rm` | Works, no AVC records |
+| `sudo -u postgres cat /etc/shadow` | Refused (the `postgres` account may not read it either) |
+| `sudo systemctl reload postgresql` | Reloaded. systemctl's password agent is denied, and it prints `Permission denied` although the reload worked |
+| `sudo systemctl --no-ask-password reload postgresql` | No message, no AVC records |
+| `sudo systemctl edit postgresql` | Refused in `dbadmin_t`. The old rule lets sudo run it; the role domain stops it |
+| `grace` on `db01` | The same as `carol`: only `dbadmins` is mapped on `db01` |
+| `bob` on `web01`: `sudo systemctl reload nginx`, `status nginx` | Works in `webadmin_t`, as with 0.8.2 |
+| `bob` on `web01`: the vim escape from step 8 | The shell stays in `webadmin_t`; `cat /etc/shadow` is refused by SELinux |
+
+Use `--no-ask-password` with `systemctl` in a role: from 0.9.0 every service command is in the role's list both
+with and without it. Commands with other arguments, such as `status nginx --no-pager`, are refused by sudo, as
+before.
+
+The old rule `%dbadmins DBSERVERS=(root) POSTGRES` can now go, the same way as in step 9. `(postgres) ALL` may
+stay: it runs in `dbadmin_t`.
+
 ### Updating selsudo
 
 A new selsudo release changes the generated files, even when the role files stay the same: the version is written
