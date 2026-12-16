@@ -9,8 +9,16 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from selsudo import __version__
-from selsudo.model import (FORCE_HINT, NEEDED_TYPES, PROTECTED_PATHS, TREE_SUFFIX, Config, FileAccess, Role,
-                           Service)
+from selsudo.model import (
+    FORCE_HINT,
+    NEEDED_TYPES,
+    PROTECTED_PATHS,
+    TREE_SUFFIX,
+    Config,
+    FileAccess,
+    Role,
+    Service,
+)
 
 LOGIN_MODULE = "selsudo_login"
 LOGIN_GUARD = "selsudo_login_guard"
