@@ -495,3 +495,32 @@ def test_types_paths_below_a_sensitive_directory_refused():
     lookup = FakeLookup(existing=known("postgresql_db_t"), types={"/root": "admin_home_t"})
     with pytest.raises(GenerateError, match="types/0: paths lie below directories of the type admin_home_t"):
         gen(lookup, types_data({"type": "postgresql_db_t", "access": "read", "paths": ["/root/pgsql"]}))
+
+
+# policy: the platform's interfaces, named in the role file (0.11.0)
+
+POLICY_DATA = {"name": "app", "roles": {"appclient": {
+    "group": "appclients", "policy": ["mysql_stream_connect", "sysnet_dns_name_resolve"],
+    "commands": ["/usr/bin/mysql"]}}}
+IFACES = {("interface", n) for n in ("mysql_stream_connect", "sysnet_dns_name_resolve")}
+
+
+def test_policy_calls_each_interface_with_the_role_domain():
+    files, _ = gen(FakeLookup(existing=IFACES), POLICY_DATA)
+    te = files["policy/selsudo_app.te"]
+    assert "# policy: from the role file; selsudo checks only that each interface exists\n" \
+           "mysql_stream_connect(appclient_t)\nsysnet_dns_name_resolve(appclient_t)\n" in te
+    # Still a role domain: the role guard's constraint applies whatever the interfaces allow.
+    assert "typeattribute appclient_t selsudo_role_domain;" in te
+    roles = json.loads(files["check/selsudo_app.json"])["roles"]
+    assert roles[0]["policy"] == ["mysql_stream_connect", "sysnet_dns_name_resolve"]
+
+
+def test_policy_needs_the_interface_in_the_target():
+    with pytest.raises(GenerateError, match="policy/1: no interface sysnet_dns_name_resolve in the target"):
+        gen(FakeLookup(existing={("interface", "mysql_stream_connect")}), POLICY_DATA)
+
+
+def test_roles_without_policy_list_it_empty():
+    files, _ = gen()
+    assert all(r["policy"] == [] for r in json.loads(files["check/selsudo_myapp.json"])["roles"])

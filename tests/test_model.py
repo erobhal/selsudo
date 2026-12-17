@@ -1,6 +1,6 @@
 import pytest
 
-from selsudo.model import RoleFileError, from_dict, load
+from selsudo.model import RoleFileError, from_dict, interface_risk, load, policy_warnings
 
 
 def role(**kw):
@@ -295,6 +295,7 @@ def test_commands_not_for_full_root():
     (role(files=None), "roles/devadmin/files: expected list, got NoneType"),
     (role(services=None), "roles/devadmin/services: expected list, got NoneType"),
     (role(commands=None), "roles/devadmin/commands: expected list, got NoneType"),
+    (role(policy=None), "roles/devadmin/policy: expected list, got NoneType"),
     (full(deny=None), "roles/ops/deny: expected list, got NoneType"),
     (full(deny_types=None), "roles/ops/deny_types: expected list, got NoneType"),
 ])
@@ -403,3 +404,81 @@ def test_types_not_for_full_root():
     data = {"name": "test", "roles": {"ops": {"group": "ops", "full_root": True, "deny": ["/etc/shadow"],
                                               "types": [{"type": "x_t", "access": "read"}]}}}
     assert "types: a full_root role gets everything" in problems(data)
+
+
+# policy: the platform's own interfaces, the way out for what the other keys do not cover (0.11.0).
+
+def test_policy_names_interfaces():
+    cfg = from_dict(role(policy=["mysql_stream_connect", "sysnet_dns_name_resolve"]))
+    assert cfg.roles[0].policy == ["mysql_stream_connect", "sysnet_dns_name_resolve"]
+    assert cfg.warnings == []
+
+
+def test_policy_alone_grants_something():
+    data = {"name": "test", "roles": {"client": {"group": "clients", "policy": ["mysql_stream_connect"]}}}
+    assert from_dict(data).roles[0].policy == ["mysql_stream_connect"]
+
+
+@pytest.mark.parametrize("value, msg", [
+    # Names only: selsudo writes the call with the role's domain, so a role file cannot write a rule of
+    # its own.
+    (["mysql_stream_connect(devadmin_t)"], "the name of an interface"),
+    (["allow devadmin_t shadow_t:file read;"], "the name of an interface"),
+    (["mysql_stream_connect\nallow"], "the name of an interface"),
+    (["_private"], "the name of an interface"),
+    ([42], "the name of an interface"),
+    (["x" * 101], "the name of an interface"),
+    (["mysql_stream_connect", "mysql_stream_connect"], "mysql_stream_connect appears twice"),
+    ("mysql_stream_connect", "expected list"),
+])
+def test_policy_form_refused(value, msg):
+    assert msg in problems(role(policy=value))
+
+
+@pytest.mark.parametrize("name, why", [
+    ("rpm_domtrans", "out of its own domain"),
+    ("journalctl_run", "out of its own domain"),
+    ("unconfined_domain", "out of its own domain"),
+    ("files_unconfined", "out of its own domain"),
+    ("selinux_set_enforce_mode", "SELinux itself"),
+    ("seutil_manage_module_store", "SELinux itself"),
+    ("files_manage_etc_files", "generic system files"),
+    ("files_rw_etc_files", "generic system files"),
+    # Measured in the build policy (2026-12-17): read on shadow_t and cert_t, and the raw disk.
+    ("files_read_all_files", "every file, device or domain"),
+    ("storage_raw_read_fixed_disk", "every file, device or domain"),
+    ("domain_read_all_domains_state", "every file, device or domain"),
+    ("auth_read_shadow", "secrets"),
+    ("miscfiles_read_generic_certs", "secrets"),
+    ("auth_use_nsswitch", "secrets"),
+])
+def test_policy_risky_interfaces_need_force(name, why):
+    assert why in interface_risk(name)
+    msg = problems(role(policy=[name]))
+    assert f"roles/devadmin/policy/0: {name} " in msg and "--force accepts it" in msg
+    cfg = from_dict(role(policy=[name]), force=True)
+    assert cfg.roles[0].policy == [name]
+    assert any(name in w and "accepted with --force" in w for w in cfg.warnings)
+
+
+@pytest.mark.parametrize("name", [
+    "mysql_stream_connect", "files_search_var_lib", "files_read_usr_files", "logging_read_generic_logs",
+    "init_read_runtime_files",          # runtime is not run
+    "corenet_tcp_connect_http_port",
+])
+def test_policy_ordinary_interfaces_pass(name):
+    assert interface_risk(name) is None
+    assert from_dict(role(policy=[name])).roles[0].policy == [name]
+
+
+def test_policy_not_for_full_root():
+    data = {"name": "test", "roles": {"ops": {"group": "ops", "full_root": True, "deny": ["/etc/shadow"],
+                                              "policy": ["mysql_stream_connect"]}}}
+    assert "roles/ops/policy: a full_root role gets everything" in problems(data)
+
+
+def test_policy_warns_at_every_build():
+    (w,) = policy_warnings(from_dict(role(policy=["mysql_stream_connect", "sysnet_dns_name_resolve"])))
+    assert w.startswith("roles/devadmin: policy calls mysql_stream_connect, sysnet_dns_name_resolve.")
+    assert "the guards still hold" in w
+    assert policy_warnings(from_dict(role())) == []

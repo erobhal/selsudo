@@ -288,3 +288,60 @@ def test_types_compile_and_link(tmp_path):
     assert allowed("default_t", "dir", "search")
     assert not allowed("default_t", "dir", "read")
     assert not allowed("mysqld_db_t", "file", "read")
+
+
+POLICY = """\
+name: app
+roles:
+  appclient:
+    group: appclients
+    policy: [postgresql_stream_connect]
+    commands: [/usr/bin/psql]
+"""
+
+
+def test_policy_interfaces_are_looked_up_in_the_target():
+    from selsudo.policy import SystemLookup
+
+    lookup = SystemLookup()
+    assert lookup.exists("interface", "postgresql_stream_connect")
+    assert lookup.exists("interface", "mysql_stream_connect")
+    assert lookup.exists("interface", "logging_read_generic_logs")
+    assert not lookup.exists("interface", "postgresql_stream_connekt")
+
+
+def test_policy_compiles_links_and_stays_a_role_domain(tmp_path, capsys):
+    """policy: calls the platform's interface with the role's domain. The role gets what it gives, nothing
+    of the database's files, and stays in the role guard's attribute."""
+    import setools
+
+    rolefile = tmp_path / "app.yaml"
+    rolefile.write_text(POLICY)
+    out = tmp_path / "out"
+    assert main(["generate", str(rolefile), "-o", str(out)]) == 0
+    assert "WARNING roles/appclient: policy calls postgresql_stream_connect." in capsys.readouterr().err
+    (target,) = list(out.iterdir())
+    p = target / "policy"
+    subprocess.run(["semodule", "-n", "-i", str(p / "selsudo_login.pp"), str(p / "selsudo_login_guard.cil"),
+                    str(p / "selsudo_role_guard.cil"), str(p / "selsudo_app.pp")], check=True,
+                   capture_output=True)
+    pol = setools.SELinuxPolicy("/etc/selinux/targeted/policy/policy."
+                                + str(max(int(x.name.split(".")[1])
+                                          for x in Path("/etc/selinux/targeted/policy").glob("policy.*"))))
+    if not any(str(t) == "appclient_t" for t in pol.types()):
+        pytest.skip("the policy file was not rebuilt by semodule -n in this container")
+
+    def allowed(target_type, tclass, perm):
+        return list(setools.TERuleQuery(pol, ruletype=["allow"], source="appclient_t", target=target_type,
+                                        tclass=[tclass], perms={perm}).results())
+
+    assert allowed("postgresql_t", "unix_stream_socket", "connectto")
+    assert not allowed("postgresql_db_t", "file", "read")
+    assert "appclient_t" in {str(t) for t in pol.lookup_typeattr("selsudo_role_domain").expand()}
+
+
+def test_policy_unknown_interface_stops_generate(tmp_path, capsys):
+    rolefile = tmp_path / "app.yaml"
+    rolefile.write_text(POLICY.replace("postgresql_stream_connect", "postgresql_stream_connekt"))
+    assert main(["generate", str(rolefile), "-o", str(tmp_path / "out")]) == 1
+    assert "policy/0: no interface postgresql_stream_connekt in the target policy" in capsys.readouterr().err

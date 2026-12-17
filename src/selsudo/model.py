@@ -17,6 +17,29 @@ SERVICE_PERMS = ("start", "stop", "status", "reload", "enable", "disable")
 CONNECT_SERVICES = ("postgresql",)
 # Logs a role may read (logs:). journal: sudo journalctl, run in the role domain (policy.LOG_RULES).
 LOG_SOURCES = ("journal",)
+# policy: the platform's own interfaces (selinux-policy-devel), each called with the role's domain as its
+# only argument: the way out for what the other keys do not cover, without a new selsudo release. Only the
+# name's form and these refusals are checked here, and generate checks that the interface exists. What it
+# allows is the role author's choice; the guards are constraints and still hold.
+_INTERFACE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+_INTERFACE_RISKS = (
+    (re.compile(r"(selinux|seutil)_.*"), "reaches SELinux itself (its mode, booleans, policy or labels)"),
+    (re.compile(r".*(domtrans|unconfined).*|(.*_)?run(_.*)?"), "takes the role out of its own domain"),
+    (re.compile(r"files_.*(manage|write|rw|create|delete|rename|relabel|setattr|append).*"),
+     "changes generic system files; give the role's own paths under files instead"),
+    # files_read_all_files reads shadow_t and cert_t; storage_raw_read_fixed_disk reads the whole disk.
+    (re.compile(r"(.*_)?(all|raw)(_.*)?"), "reaches every file, device or domain of a kind"),
+    # nsswitch: the attribute nsswitch_domain may read cert_t, and with it every private TLS key.
+    (re.compile(r".*(shadow|cert|_key|keytab|secret|nsswitch).*"),
+     "reaches secrets (passwords, private keys)"),
+)
+
+
+def interface_risk(name: str) -> str | None:
+    """Why policy: may not call this interface without --force, or None. The same lines as the rest of the
+    role file: the role stays in its domain, SELinux stays out of its reach, and generic system files and
+    secrets are never given as a whole. By name only: it catches the obvious mistakes, it is no boundary."""
+    return next((why for pattern, why in _INTERFACE_RISKS if pattern.fullmatch(name)), None)
 
 # Paths too broad to get a type of their own. Relabeling them would affect the whole system.
 PROTECTED_PATHS = frozenset([
@@ -189,6 +212,8 @@ class Role:
     logs: list[str] = field(default_factory=list)
     # Existing file types the role gets as they are (types:). Generate refuses generic and sensitive ones.
     types: list[TypeAccess] = field(default_factory=list)
+    # The platform's interfaces the role file names (policy:), each called with the role's domain.
+    policy: list[str] = field(default_factory=list)
 
     @property
     def role(self) -> str:
@@ -485,11 +510,42 @@ def _types(items: Any, where: str, problems: list[str]) -> list[TypeAccess]:
     return out
 
 
+def _policy(items: Any, where: str, problems: list[str], warnings: list[str], force: bool) -> list[str]:
+    """The platform's interfaces the role calls (policy:). Only the form and interface_risk are checked here;
+    whether each exists in the target policy is checked by generate."""
+    out: list[str] = []
+    if not _expect(items, list, where, problems):
+        return out
+    for i, name in enumerate(items):
+        w = f"{where}/{i}"
+        if not isinstance(name, str) or not _INTERFACE.fullmatch(name) or len(name) > 100:
+            problems.append(f"{w}: {name!r}: the name of an interface of the platform's policy, for example "
+                            "postgresql_stream_connect (audit2allow -R suggests them)")
+            continue
+        if name in out:
+            problems.append(f"{w}: {name} appears twice in this role")
+            continue
+        why = interface_risk(name)
+        if why:
+            _refuse(f"{w}: {name} {why}", force, problems, warnings)
+            if not force:
+                continue
+        out.append(name)
+    return out
+
+
 def sudo_all_warnings(cfg: Config) -> list[str]:
     """One warning per role whose sudoers rule says ALL although it is not a full-root role."""
     return [f"roles/{r.name}: no commands list, so its sudoers rule allows ALL commands and only the SELinux "
             "domain limits it; list what members run under commands" for r in cfg.roles
             if not r.full_root and r.commands is None]
+
+
+def policy_warnings(cfg: Config) -> list[str]:
+    """One warning per role with policy: lines, so that they are read at every build and in the review."""
+    return [f"roles/{r.name}: policy calls {', '.join(r.policy)}. selsudo does not check what these platform "
+            "interfaces allow: the guards still hold, but anything else they give, the role gets"
+            for r in cfg.roles if r.policy]
 
 
 def _deny_types(items: Any, where: str, problems: list[str]) -> list[str]:
@@ -559,7 +615,7 @@ def _role(rname: Any, r: Any, groups: dict[str, str], problems: list[str], warni
     if not _expect(r, dict, w, problems):
         return None
     keys = {"group", "description", "files", "services", "full_root", "deny", "deny_types", "commands",
-            "connect", "logs", "types"}
+            "connect", "logs", "types", "policy"}
     _keys(r, keys, {"group"}, w, problems)
     group = r.get("group")
     if not isinstance(group, str) or not _GROUP.fullmatch(group):
@@ -585,7 +641,7 @@ def _role(rname: Any, r: Any, groups: dict[str, str], problems: list[str], warni
 
 def _full_root_role(rname: str, group: str, desc: str, r: dict, w: str, problems: list[str]) -> Role:
     """Everything apart from the deny paths and types: files and services would add nothing."""
-    for k in ("files", "services", "commands", "connect", "logs", "types"):
+    for k in ("files", "services", "commands", "connect", "logs", "types", "policy"):
         if k in r:
             problems.append(f"{w}/{k}: a full_root role gets everything; list exceptions under deny")
     # A key left empty (null) is an error, like a missing list anywhere else.
@@ -609,6 +665,7 @@ def _allow_list_role(rname: str, group: str, desc: str, r: dict, w: str, problem
     role.connect = _connect(r.get("connect", []), f"{w}/connect", problems)
     role.logs = _logs(r.get("logs", []), f"{w}/logs", problems)
     role.types = _types(r.get("types", []), f"{w}/types", problems)
+    role.policy = _policy(r.get("policy", []), f"{w}/policy", problems, warnings, force)
     if "commands" in r:
         # An empty list is allowed: the role runs only the systemctl commands of its services.
         # An empty key (null) is not: it is too easily meant as "no list", which means ALL.
@@ -616,7 +673,7 @@ def _allow_list_role(rname: str, group: str, desc: str, r: dict, w: str, problem
         if not role.sudo_commands():
             problems.append(f"{w}/commands: the role may run no command; list at least one, or "
                             "give it services")
-    if not (role.files or role.services or role.connect or role.logs or role.types):
+    if not (role.files or role.services or role.connect or role.logs or role.types or role.policy):
         problems.append(f"{w}: the role grants nothing")
     return role
 

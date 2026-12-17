@@ -39,7 +39,7 @@ def _warn(warnings: list[str]) -> None:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
-    from selsudo.model import RoleFileError, load, sudo_all_warnings
+    from selsudo.model import RoleFileError, load, policy_warnings, sudo_all_warnings
     from selsudo.policy import LOGIN_MODULE, GenerateError, SystemLookup, generate
 
     try:
@@ -62,6 +62,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         return 1
     _warn(cfg.warnings)
     _warn(sudo_all_warnings(cfg))
+    _warn(policy_warnings(cfg))
     out = Path(args.output) / target
     for name, text in files.items():
         path = out / name
