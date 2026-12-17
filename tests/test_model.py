@@ -330,6 +330,45 @@ def test_connect_not_for_full_root():
     assert "a full_root role gets everything" in problems(data)
 
 
+# logs: reading the journal (0.10.0).
+
+def test_logs_journal_adds_journalctl_to_the_command_list():
+    data = {"name": "test", "roles": {"ops": {"group": "ops", "logs": ["journal"], "commands": [],
+                                              "services": [{"unit": "nginx.service", "allow": ["status"]}]}}}
+    r = from_dict(data).roles[0]
+    assert r.logs == ["journal"]
+    cmds = r.sudo_commands()
+    assert cmds[-1] == "/usr/bin/journalctl"
+    assert "/usr/bin/systemctl status nginx" in cmds
+    assert "Cmnd_Alias SELSUDO_TEST_OPS = " in r.sudoers("selsudo_test")
+
+
+def test_logs_alone_grants_something_and_runs_journalctl():
+    data = {"name": "test", "roles": {"reader": {"group": "readers", "logs": ["journal"], "commands": []}}}
+    assert from_dict(data).roles[0].sudo_commands() == ["/usr/bin/journalctl"]
+
+
+def test_logs_without_commands_list_is_all():
+    data = {"name": "test", "roles": {"reader": {"group": "readers", "logs": ["journal"]}}}
+    assert from_dict(data).roles[0].sudo_commands() is None
+
+
+@pytest.mark.parametrize("value, msg", [
+    (["syslog"], "knows how to read journal"),
+    (["journal", "journal"], "appears twice"),
+    ("journal", "expected list"),
+    (None, "roles/devadmin/logs: expected list, got NoneType"),
+])
+def test_logs_refused(value, msg):
+    assert msg in problems(role(logs=value))
+
+
+def test_logs_not_for_full_root():
+    data = {"name": "test", "roles": {"ops": {"group": "ops", "full_root": True, "deny": ["/etc/shadow"],
+                                              "logs": ["journal"]}}}
+    assert "roles/ops/logs: a full_root role gets everything" in problems(data)
+
+
 # types: existing file types as they are (0.9.0).
 
 def test_types_with_paths():

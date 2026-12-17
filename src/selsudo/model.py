@@ -15,6 +15,8 @@ SERVICE_PERMS = ("start", "stop", "status", "reload", "enable", "disable")
 # Services a role may connect to as a client (connect:). Each name stands for the platform's own interfaces,
 # chosen and tested in selsudo (policy.CONNECT_RULES), so a role author needs no SELinux types for it.
 CONNECT_SERVICES = ("postgresql",)
+# Logs a role may read (logs:). journal: sudo journalctl, run in the role domain (policy.LOG_RULES).
+LOG_SOURCES = ("journal",)
 
 # Paths too broad to get a type of their own. Relabeling them would affect the whole system.
 PROTECTED_PATHS = frozenset([
@@ -83,6 +85,7 @@ _SOURCE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")
 _COMMAND = re.compile(r"(/[A-Za-z0-9._+-]+)+( [A-Za-z0-9._+/@%*?-]+)*")
 SYSTEMCTL = "/usr/bin/systemctl"
 NO_ASK_PASSWORD = "--no-ask-password"
+JOURNALCTL = "/usr/bin/journalctl"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 
 # The shared login module and the types it declares. A role file must not replace or extend them.
@@ -182,6 +185,8 @@ class Role:
     commands: list[str] | None = None
     # Services the role may connect to as a client, from CONNECT_SERVICES.
     connect: list[str] = field(default_factory=list)
+    # Logs the role may read, from LOG_SOURCES.
+    logs: list[str] = field(default_factory=list)
     # Existing file types the role gets as they are (types:). Generate refuses generic and sensitive ones.
     types: list[TypeAccess] = field(default_factory=list)
 
@@ -199,7 +204,8 @@ class Role:
 
     def sudo_commands(self) -> list[str] | None:
         """The command list of the role's sudoers rule, or None for ALL: the systemctl commands of its
-        services, then the commands of the role file. restart comes with start and stop together. A unit
+        services, journalctl for logs: [journal] (no arguments listed, so any: journalctl only reads what
+        the role domain may read), then the commands of the role file. restart comes with start and stop together. A unit
         is listed with and without .service, the two ways people type it, and each command also with
         --no-ask-password: without it systemctl starts its password agent, which the role is denied (it
         could capture passphrases), and prints "Permission denied" although the action succeeded."""
@@ -214,6 +220,8 @@ class Role:
                 for unit in (svc.unit, svc.stem):
                     out.append(f"{SYSTEMCTL} {a} {unit}")
                     out.append(f"{SYSTEMCTL} {NO_ASK_PASSWORD} {a} {unit}")
+        if "journal" in self.logs:
+            out.append(JOURNALCTL)
         out += self.commands
         return list(dict.fromkeys(out))
 
@@ -423,6 +431,22 @@ def _connect(items: Any, where: str, problems: list[str]) -> list[str]:
     return out
 
 
+def _logs(items: Any, where: str, problems: list[str]) -> list[str]:
+    """Logs the role reads: names from LOG_SOURCES."""
+    out: list[str] = []
+    if not _expect(items, list, where, problems):
+        return out
+    for i, s in enumerate(items):
+        w = f"{where}/{i}"
+        if s not in LOG_SOURCES:
+            problems.append(f"{w}: {s!r}: selsudo knows how to read {', '.join(LOG_SOURCES)}")
+        elif s in out:
+            problems.append(f"{w}: {s} appears twice in this role")
+        else:
+            out.append(s)
+    return out
+
+
 def _types(items: Any, where: str, problems: list[str]) -> list[TypeAccess]:
     """Existing file types the role gets: type, access and optional paths. Only the form is checked here;
     whether the type exists, is a file type and is safe to give is checked by generate."""
@@ -535,7 +559,7 @@ def _role(rname: Any, r: Any, groups: dict[str, str], problems: list[str], warni
     if not _expect(r, dict, w, problems):
         return None
     keys = {"group", "description", "files", "services", "full_root", "deny", "deny_types", "commands",
-            "connect", "types"}
+            "connect", "logs", "types"}
     _keys(r, keys, {"group"}, w, problems)
     group = r.get("group")
     if not isinstance(group, str) or not _GROUP.fullmatch(group):
@@ -561,7 +585,7 @@ def _role(rname: Any, r: Any, groups: dict[str, str], problems: list[str], warni
 
 def _full_root_role(rname: str, group: str, desc: str, r: dict, w: str, problems: list[str]) -> Role:
     """Everything apart from the deny paths and types: files and services would add nothing."""
-    for k in ("files", "services", "commands", "connect", "types"):
+    for k in ("files", "services", "commands", "connect", "logs", "types"):
         if k in r:
             problems.append(f"{w}/{k}: a full_root role gets everything; list exceptions under deny")
     # A key left empty (null) is an error, like a missing list anywhere else.
@@ -583,6 +607,7 @@ def _allow_list_role(rname: str, group: str, desc: str, r: dict, w: str, problem
                 _files(r.get("files", []), f"{w}/files", problems, warnings, force),
                 _services(r.get("services", []), f"{w}/services", problems))
     role.connect = _connect(r.get("connect", []), f"{w}/connect", problems)
+    role.logs = _logs(r.get("logs", []), f"{w}/logs", problems)
     role.types = _types(r.get("types", []), f"{w}/types", problems)
     if "commands" in r:
         # An empty list is allowed: the role runs only the systemctl commands of its services.
@@ -591,7 +616,7 @@ def _allow_list_role(rname: str, group: str, desc: str, r: dict, w: str, problem
         if not role.sudo_commands():
             problems.append(f"{w}/commands: the role may run no command; list at least one, or "
                             "give it services")
-    if not (role.files or role.services or role.connect or role.types):
+    if not (role.files or role.services or role.connect or role.logs or role.types):
         problems.append(f"{w}: the role grants nothing")
     return role
 

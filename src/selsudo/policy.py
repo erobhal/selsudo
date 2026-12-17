@@ -71,6 +71,25 @@ CONNECT_RULES = {
                    ("postgresql_stream_connect({d})", "postgresql_search_db({d})")),
 }
 
+# logs: in a role file. Like CONNECT_RULES: the types that must exist, and the platform's interfaces.
+# journal: journalctl runs in the role domain, not in the platform's journalctl_t. That domain may run any
+# program of base_ro_file_type and read etc_t, and is not a role domain, so a shell started from the pager
+# would leave selsudo_role_guard behind. The journal files are var_log_t, a generic type that types: refuses:
+# here the role reads every var_log_t file on purpose (messages and secure too), read only. watch lets
+# journalctl -f wake up at once instead of polling, map lets it read a volatile journal in /run/log/journal,
+# and init_var_lib_t holds the message catalog (/var/lib/systemd/catalog/database), which journalctl maps:
+# without it journalctl prints "Failed to find catalog entry" for every entry with a message ID. That type
+# also has the timer stamps, and on Rocky 9 the random seed (/var/lib/systemd/random-seed; random_seed_t on
+# Rocky 10). fs_getattr_tmpfs, fs_getattr_xattr_fs: journalctl checks the file systems of /run and /
+# (statfs), nothing in them.
+LOG_RULES = {
+    "journal": (("journalctl_exec_t", "var_log_t", "syslogd_var_run_t", "init_var_lib_t"),
+                ("journalctl_exec({d})", "logging_read_generic_logs({d})", "logging_read_syslog_pid({d})",
+                 "logging_mmap_journal({d})", "logging_watch_generic_log_dirs({d})",
+                 "logging_watch_journal_dir({d})", "init_search_var_lib_dirs({d})",
+                 "init_mmap_read_var_lib_files({d})", "fs_getattr_tmpfs({d})", "fs_getattr_xattr_fs({d})")),
+}
+
 
 def sensitive_type(t: str) -> bool:
     return t in SENSITIVE_TYPES or _SENSITIVE_TYPE.fullmatch(t) is not None
@@ -387,6 +406,23 @@ class _Planner:
             blocks.append((f"connect to {name} as a client", [r.format(d=role.domain) for r in rules]))
         return blocks
 
+    def log_blocks(self, role: Role) -> list[tuple[str, list[str]]]:
+        """Read access to the logs of logs:, through the platform's interfaces."""
+        blocks = []
+        for i, name in enumerate(role.logs):
+            types, rules = LOG_RULES[name]
+            missing = [t for t in types if not self.lookup.exists("type", t)]
+            if missing:
+                self.errors.append(f"roles/{role.name}/logs/{i}: {name}: no type {', '.join(missing)} in the "
+                                   "target policy")
+                continue
+            self.notes.append(f"roles/{role.name}: reads the {name} with sudo journalctl, and with it every "
+                              "var_log_t file (/var/log/messages and /var/log/secure too), and the "
+                              "init_var_lib_t files for the message catalog (on Rocky 9 the random seed "
+                              "too), read only.")
+            blocks.append((f"read the {name}", [r.format(d=role.domain) for r in rules]))
+        return blocks
+
     def type_blocks(self, role: Role) -> list[tuple[str, list[str]]]:
         """types: access to every file with an existing type, wherever it is, and search on the directories
         above the paths the role file names for it. Nothing is relabeled."""
@@ -679,7 +715,7 @@ def generate(cfg: Config, lookup: Lookup, target: str) -> tuple[dict[str, str], 
     for role in cfg.roles:
         p.check_names(role)
         roles.append((role, p.file_blocks(role) + p.type_blocks(role) + p.service_blocks(role)
-                      + p.connect_blocks(role) + p.deny_blocks(role)))
+                      + p.connect_blocks(role) + p.log_blocks(role) + p.deny_blocks(role)))
     if p.errors:
         raise GenerateError("\n".join(p.errors))
 
@@ -721,6 +757,7 @@ def _check_file(cfg: Config, p: _Planner, target: str, src: str) -> str:
         "source": src,
         "roles": [{"name": r.name, "role": r.role, "domain": r.domain, "user": r.user, "group": r.group,
                    "full_root": r.full_root, "commands": r.sudo_commands(), "connect": r.connect,
+                   "logs": r.logs,
                    "types": [{"type": ta.type, "access": ta.access, "paths": list(ta.paths)} for ta in r.types],
                    "sudoers": r.sudoers(cfg.module)} for r in cfg.roles],
         "labels": [{"path": ft.base, "tree": ft.is_tree, "type": ft.name, "new": ft.new}

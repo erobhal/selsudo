@@ -188,6 +188,66 @@ def test_connect_compiles_and_links(tmp_path):
     assert not allowed("postgresql_db_t", "dir", "add_name")
 
 
+LOGS = """\
+name: ops
+roles:
+  operator:
+    group: operators
+    services:
+      - {unit: nginx.service, allow: [start, stop, status]}
+    logs: [journal]
+    commands: []
+"""
+
+
+def test_logs_journal_compiles_and_reads_only(tmp_path):
+    """logs: journal runs journalctl in the role domain: read on the journal, nothing to write or remove
+    there (journalctl --vacuum-*), no shell or other program, and the etc_t guard still applies."""
+    import setools
+
+    rolefile = tmp_path / "ops.yaml"
+    rolefile.write_text(LOGS)
+    out = tmp_path / "out"
+    assert main(["generate", str(rolefile), "-o", str(out)]) == 0
+    (target,) = list(out.iterdir())
+    p = target / "policy"
+    subprocess.run(["semodule", "-n", "-i", str(p / "selsudo_login.pp"), str(p / "selsudo_login_guard.cil"),
+                    str(p / "selsudo_role_guard.cil"), str(p / "selsudo_ops.pp")], check=True, capture_output=True)
+    pol = setools.SELinuxPolicy("/etc/selinux/targeted/policy/policy."
+                                + str(max(int(x.name.split(".")[1])
+                                          for x in Path("/etc/selinux/targeted/policy").glob("policy.*"))))
+    if not any(str(t) == "operator_t" for t in pol.types()):
+        pytest.skip("the policy file was not rebuilt by semodule -n in this container")
+
+    def allowed(target_type, tclass, perm):
+        return list(setools.TERuleQuery(pol, ruletype=["allow"], source="operator_t", target=target_type,
+                                        tclass=[tclass], perms={perm}).results())
+
+    assert allowed("journalctl_exec_t", "file", "execute")
+    assert allowed("var_log_t", "file", "read")
+    assert allowed("var_log_t", "dir", "read")
+    assert allowed("syslogd_var_run_t", "file", "read")
+    assert allowed("syslogd_var_run_t", "file", "map")
+    # journalctl -f: inotify on the journal directories instead of polling.
+    assert allowed("var_log_t", "dir", "watch")
+    assert allowed("syslogd_var_run_t", "dir", "watch")
+    # The message catalog, /var/lib/systemd/catalog/database (lab 2026-12-17: "Failed to find catalog entry").
+    assert allowed("init_var_lib_t", "dir", "search")
+    assert allowed("init_var_lib_t", "file", "read")
+    assert allowed("init_var_lib_t", "file", "map")     # journalctl maps the catalog (second live test)
+    assert not allowed("init_var_lib_t", "file", "write")
+    assert allowed("tmpfs_t", "filesystem", "getattr")
+    assert allowed("fs_t", "filesystem", "getattr")     # statfs on / (third live test)
+    for perm in ("write", "unlink", "append", "setattr"):
+        assert not allowed("var_log_t", "file", perm), perm
+    assert not allowed("var_log_t", "dir", "remove_name")
+    # The pager (and a shell from it) runs in the role domain, which ran base_ro_file_type programs before
+    # logs: too. No transition to the platform's journalctl_t, which is no role domain.
+    assert not list(setools.TERuleQuery(pol, ruletype=["type_transition"], source="operator_t",
+                                        target="journalctl_exec_t").results())
+    assert "operator_t" in {str(t) for t in pol.lookup_typeattr("selsudo_role_domain").expand()}
+
+
 TYPES = """\
 name: dbfiles
 roles:
