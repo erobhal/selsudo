@@ -75,10 +75,17 @@ CONNECT_RULES = {
 # journal: journalctl runs in the role domain, not in the platform's journalctl_t. That domain may run any
 # program of base_ro_file_type and read etc_t, and is not a role domain, so a shell started from the pager
 # would leave selsudo_role_guard behind. The journal files are var_log_t, a generic type that types: refuses:
-# here the role reads every var_log_t file on purpose (messages and secure too), read only.
+# here the role reads every var_log_t file on purpose (messages and secure too), read only. watch lets
+# journalctl -f wake up at once instead of polling, map lets it read a volatile journal in /run/log/journal,
+# and init_var_lib_t holds the message catalog (/var/lib/systemd/catalog/database): without it journalctl
+# prints "Failed to find catalog entry" for every entry with a message ID. That type also has the timer
+# stamps, and on Rocky 9 the random seed (/var/lib/systemd/random-seed; random_seed_t on Rocky 10).
 LOG_RULES = {
-    "journal": (("journalctl_exec_t", "var_log_t", "syslogd_var_run_t"),
-                ("journalctl_exec({d})", "logging_read_generic_logs({d})", "logging_read_syslog_pid({d})")),
+    "journal": (("journalctl_exec_t", "var_log_t", "syslogd_var_run_t", "init_var_lib_t"),
+                ("journalctl_exec({d})", "logging_read_generic_logs({d})", "logging_read_syslog_pid({d})",
+                 "logging_mmap_journal({d})", "logging_watch_generic_log_dirs({d})",
+                 "logging_watch_journal_dir({d})", "init_search_var_lib_dirs({d})",
+                 "init_read_var_lib_files({d})")),
 }
 
 
@@ -408,7 +415,9 @@ class _Planner:
                                    "target policy")
                 continue
             self.notes.append(f"roles/{role.name}: reads the {name} with sudo journalctl, and with it every "
-                              "var_log_t file (/var/log/messages and /var/log/secure too), read only.")
+                              "var_log_t file (/var/log/messages and /var/log/secure too), and the "
+                              "init_var_lib_t files for the message catalog (on Rocky 9 the random seed "
+                              "too), read only.")
             blocks.append((f"read the {name}", [r.format(d=role.domain) for r in rules]))
         return blocks
 

@@ -150,9 +150,13 @@ roles:
 
 - `logs` lists logs the role may read. selsudo knows `journal`: `sudo journalctl` with any arguments
   (`/usr/bin/journalctl` is added to the command list), run in the role's domain with the platform's own
-  interfaces (`journalctl_exec`, `logging_read_generic_logs`, `logging_read_syslog_pid`). Read only:
-  `journalctl --vacuum-*` and the like are denied. The journal files share the type `var_log_t` with other
-  logs, so the role reads every `var_log_t` file, `/var/log/messages` and `/var/log/secure` too (section 6).
+  interfaces: read the journal (`logging_read_generic_logs`, `logging_read_syslog_pid`,
+  `logging_mmap_journal`), follow it with `-f` (`logging_watch_generic_log_dirs`, `logging_watch_journal_dir`)
+  and read systemd's message catalog in `/var/lib/systemd` (`init_search_var_lib_dirs`,
+  `init_read_var_lib_files`). Read only: `journalctl --vacuum-*` and the like are denied. The journal files
+  share the type `var_log_t` with other logs, so the role reads every `var_log_t` file, `/var/log/messages`
+  and `/var/log/secure` too, and the catalog's type also covers the timer stamps and, on Rocky 9, the random
+  seed (section 6).
   Without it a mapped member has no journal at all: the login domain may not read it, even in the group
   `systemd-journal`.
 
@@ -545,7 +549,7 @@ It changes nothing. It reports (exit code 1 on any ERROR):
 | A unit file relabeled without `systemctl daemon-reload` (the Puppet module does not run it) | The role is denied `systemctl start/stop` until the next reload; `check` does not report it | Reload as in section 4 |
 | A role with `services` runs `systemctl enable` or `disable` on any unit | systemd checks SELinux for start and stop, but not for enabling or disabling unit files (only polkit, which root passes; systemd 252 and 257). The role can switch any installed service on or off at boot, `sshd` included. Not tested: enabling a unit file the role wrote itself, which would be root outside the role. `check` does not see it | A `commands` list lets sudo run `systemctl enable` only for the role's own units. It holds only while the list has no program that starts a shell (`vi`, `less`, `bash`, ...): from that shell the role's domain runs `systemctl` itself. Otherwise give `services` only to people who would be trusted with that, and manage the enabled state of important services in Puppet (`service { 'sshd': enable => true }`) |
 | A role with `connect: [postgresql]` whose members may `sudo -u postgres` | They are the database's superuser. `COPY ... TO PROGRAM` and similar run commands in the database server's domain (`postgresql_t`), not in the role | The same as without selsudo. Give members a database account of their own with the rights they need, rather than `sudo -u postgres` |
-| A role with `logs: [journal]` | It reads the whole journal, every service's, and every `var_log_t` file (`/var/log/secure` shows who logged in and ran sudo). Read only | The same as `sudo journalctl` without selsudo. Give it to roles that would read the logs anyway |
+| A role with `logs: [journal]` | It reads the whole journal, every service's, and every `var_log_t` file (`/var/log/secure` shows who logged in and ran sudo). Also the `init_var_lib_t` files in `/var/lib/systemd` (the message catalog, timer stamps; on Rocky 9 the random seed, which only feeds the random number generator early at the next boot). Read only | The same as `sudo journalctl` without selsudo. Give it to roles that would read the logs anyway |
 | Sudo rules of role members that selsudo did not write | They run in the role (section 2, Other sudo rules). A `NOPASSWD` rule of a full-root group is a way into full root without a password | Your choice; review them when you map a group |
 | A role that may control a service whose unit runs code from the role's files | The role can run code as that service | Inherent in administering the application: keep such roles narrow |
 | A full-root role (`full_root`) | Root apart from its deny paths, and it can still reach them other ways: start a command outside the role (`systemd-run`, a cron job, a service it writes), read the raw disk, load a kernel module. Each leaves a trace (audit log, unit, job), and plain sudo would give the paths away without one | Use `files` roles where you can; full root with exceptions for those who need root anyway. Keep the deny list to what matters most |

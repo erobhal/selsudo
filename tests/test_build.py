@@ -227,6 +227,14 @@ def test_logs_journal_compiles_and_reads_only(tmp_path):
     assert allowed("var_log_t", "file", "read")
     assert allowed("var_log_t", "dir", "read")
     assert allowed("syslogd_var_run_t", "file", "read")
+    assert allowed("syslogd_var_run_t", "file", "map")
+    # journalctl -f: inotify on the journal directories instead of polling.
+    assert allowed("var_log_t", "dir", "watch")
+    assert allowed("syslogd_var_run_t", "dir", "watch")
+    # The message catalog, /var/lib/systemd/catalog/database (lab 2026-12-17: "Failed to find catalog entry").
+    assert allowed("init_var_lib_t", "dir", "search")
+    assert allowed("init_var_lib_t", "file", "read")
+    assert not allowed("init_var_lib_t", "file", "write")
     for perm in ("write", "unlink", "append", "setattr"):
         assert not allowed("var_log_t", "file", perm), perm
     assert not allowed("var_log_t", "dir", "remove_name")
