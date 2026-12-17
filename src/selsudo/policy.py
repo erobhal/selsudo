@@ -6,6 +6,7 @@ import json
 import re
 import stat
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from selsudo import __version__
@@ -109,13 +110,18 @@ FORBIDDEN_ROLES = ("unconfined_r", "sysadm_r", "secadm_r", "auditadm_r", "staff_
 class Lookup(Protocol):
     def type_of(self, path: str, is_dir: bool) -> str: ...
     def specific_below(self, base: str) -> list[str]: ...
-    def exists(self, kind: str, name: str) -> bool: ...     # kind: type | role | user | file_type
+    def exists(self, kind: str, name: str) -> bool: ...     # kind: type | role | user | file_type | interface
+
+
+# An interface definition in selinux-policy-devel's include files, for policy: in a role file.
+_INTERFACE_DEF = re.compile(r"^interface\(`([A-Za-z0-9_]+)'", re.MULTILINE)
 
 
 class SystemLookup:
     """Lookups against the policy installed in the build container, the same version as the target."""
 
     FILE_CONTEXTS = "/etc/selinux/targeted/contexts/files/file_contexts"
+    INCLUDE = "/usr/share/selinux/devel/include"
 
     def __init__(self):
         import selinux  # python3-libselinux
@@ -130,6 +136,7 @@ class SystemLookup:
                                      if "file_type" in {str(a) for a in t.attributes()}}}
         with open(self.FILE_CONTEXTS, encoding="utf-8", errors="replace") as f:
             self._fc = [ln.split()[0] for ln in f if ln.strip() and not ln.startswith("#")]
+        self._interfaces: set[str] | None = None     # read on first use: only policy: needs them
 
     def type_of(self, path: str, is_dir: bool) -> str:
         _, ctx = self._selinux.selabel_lookup(self._handle, path, stat.S_IFDIR if is_dir else stat.S_IFREG)
@@ -140,6 +147,12 @@ class SystemLookup:
         return sorted({r for r in self._fc if r.startswith(prefix) and len(r) > len(prefix)})
 
     def exists(self, kind: str, name: str) -> bool:
+        if kind == "interface":
+            if self._interfaces is None:
+                self._interfaces = {m.group(1) for f in Path(self.INCLUDE).rglob("*.if")
+                                    for m in _INTERFACE_DEF.finditer(f.read_text(encoding="utf-8",
+                                                                                 errors="replace"))}
+            return name in self._interfaces
         return name in self._names[kind]
 
 
@@ -422,6 +435,21 @@ class _Planner:
                               "too), read only.")
             blocks.append((f"read the {name}", [r.format(d=role.domain) for r in rules]))
         return blocks
+
+    def policy_blocks(self, role: Role) -> list[tuple[str, list[str]]]:
+        """policy: the platform's interfaces the role file names, each called with the role's domain. Only
+        their existence in the target is checked: what they allow is the role author's choice, shown by a
+        warning at every build. The guards are constraints, so they hold whatever an interface allows."""
+        rules = []
+        for i, name in enumerate(role.policy):
+            if not self.lookup.exists("interface", name):
+                self.errors.append(f"roles/{role.name}/policy/{i}: no interface {name} in the target policy "
+                                   "(selinux-policy-devel)")
+                continue
+            rules.append(f"{name}({role.domain})")
+        if not rules:
+            return []
+        return [("policy: from the role file; selsudo checks only that each interface exists", rules)]
 
     def type_blocks(self, role: Role) -> list[tuple[str, list[str]]]:
         """types: access to every file with an existing type, wherever it is, and search on the directories
@@ -715,7 +743,8 @@ def generate(cfg: Config, lookup: Lookup, target: str) -> tuple[dict[str, str], 
     for role in cfg.roles:
         p.check_names(role)
         roles.append((role, p.file_blocks(role) + p.type_blocks(role) + p.service_blocks(role)
-                      + p.connect_blocks(role) + p.log_blocks(role) + p.deny_blocks(role)))
+                      + p.connect_blocks(role) + p.log_blocks(role) + p.policy_blocks(role)
+                      + p.deny_blocks(role)))
     if p.errors:
         raise GenerateError("\n".join(p.errors))
 
@@ -757,7 +786,7 @@ def _check_file(cfg: Config, p: _Planner, target: str, src: str) -> str:
         "source": src,
         "roles": [{"name": r.name, "role": r.role, "domain": r.domain, "user": r.user, "group": r.group,
                    "full_root": r.full_root, "commands": r.sudo_commands(), "connect": r.connect,
-                   "logs": r.logs,
+                   "logs": r.logs, "policy": r.policy,
                    "types": [{"type": ta.type, "access": ta.access, "paths": list(ta.paths)} for ta in r.types],
                    "sudoers": r.sudoers(cfg.module)} for r in cfg.roles],
         "labels": [{"path": ft.base, "tree": ft.is_tree, "type": ft.name, "new": ft.new}

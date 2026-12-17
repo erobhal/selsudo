@@ -36,6 +36,12 @@ SELinux does the limiting. selsudo makes it practical to use:
 What it does not do: it does not record sessions or manage passwords (other tools do, and work alongside it),
 and a few people still need full root. Section 6 lists the gaps we know of.
 
+It is made for people who log in and use sudo. Service and automation accounts that call sudo themselves, such
+as backup, monitoring and CI agents or configuration management, are outside it. An agent that runs as a
+service never logs in, so no group mapping applies to it. The platform's own means fit it better: the service's
+own SELinux domain, or a capability in its systemd unit instead of sudo. An automation account that logs in over
+SSH could be mapped like a person, but that has not been tested.
+
 ## Introducing it
 
 SELinux is often turned off, so the [implementation guide](docs/implementation-guide.md) starts before
@@ -179,6 +185,27 @@ roles:
   too and `paths` below sensitive directories (`/root`, home directories). `manage` on a service's own type, as here, is that
   service's data.
 
+- `policy` is the way out for what the other keys do not cover, without waiting for a new selsudo. It lists
+  interfaces of the platform's own policy (`selinux-policy-devel`), and selsudo calls each with the role's
+  domain as its only argument:
+
+  ```yaml
+      policy:
+        - mysql_stream_connect       # use MySQL or MariaDB through its socket
+  ```
+
+  You don't need to know the names: `audit2allow -R` suggests them from what the role was denied (see
+  *When a role is denied something* below). `generate` checks that each interface exists in the target, and
+  refuses, unless `--force`, interfaces that take the role out of its domain (`*domtrans*`, `*_run*`,
+  `*unconfined*`), reach SELinux itself (`selinux_*`, `seutil_*`), change generic system files (`files_*` with
+  `manage`, `write`, `rw`, `create`, `delete`, `rename`, `relabel`, `setattr` or `append`), reach everything
+  of a kind (`*_all_*`, `*_raw_*`: `files_read_all_files` reads `/etc/shadow` and every private key) or reach
+  secrets (`*shadow*`, `*cert*`, `*_key*`, `*keytab*`, `*secret*`, `*nsswitch*`). These refusals go by name:
+  they catch the obvious mistakes, they are no boundary. Whatever else an interface allows, the role gets, so
+  `generate` warns about every role with `policy` at each build: read the lines in the review. The guards
+  still hold whatever the interfaces allow: they are constraints, which no allow rule lifts. Only names are
+  accepted, not rules of your own, and only interfaces that take the domain alone.
+
 - `commands` becomes the command list of the role's sudoers rule (a `Cmnd_Alias`). Each entry is an
   absolute program path, optionally with fixed arguments; `*` and `?` match as in sudoers. Characters
   sudoers gives a meaning of its own (`, : = \ # " !`) are refused.
@@ -295,6 +322,48 @@ What happens to such rules when you map a group:
 - `check` reports a role group without its `Defaults` line as an ERROR.
 - A denial that leaves no AVC is probably a `dontaudit` rule of the base policy. While you look into it, log
   them too with `semodule -DB`, and turn that off again with `semodule -B`.
+
+### When a role is denied something
+
+A member gets `Permission denied`, or a program in the role misbehaves. The audit log says what SELinux
+denied, and the platform's own tool says what would allow it. Nothing in selsudo needs to change:
+
+1. On the server, as an administrator, collect the denials of the role's domain:
+
+   ```bash
+   ausearch -m AVC,USER_AVC -ts today | grep dbadmin_t > avc.txt
+   ```
+
+   Nothing found? The base policy hides some denials (`dontaudit`). Run `semodule -DB`, let the member try
+   again, and turn it off with `semodule -B`.
+
+2. Let `audit2allow -R` suggest the platform's interfaces. In a build container, with `avc.txt` and the
+   role's generated files (`out/`) copied in, install the modules without loading them, so that the policy
+   knows the role's domain, then ask:
+
+   ```bash
+   P=out/el9/policy                       # out/el10/policy for Rocky 10
+   semodule -n -i $P/selsudo_login.pp $P/selsudo_*_guard.cil $P/selsudo_db.pp
+   sepolgen-ifgen
+   audit2allow -R -p /etc/selinux/targeted/policy/policy.* -i avc.txt
+   ```
+
+   Without the modules it stops with `could not convert ... to sid`. A warning about a cross-device link
+   from `semodule` is normal in a container. It prints lines such as `postgresql_stream_connect(dbadmin_t)`.
+
+3. Give each to the role with the key that fits, and skip what the role should not have:
+
+   | The denial is about | Key |
+   |---|---|
+   | The application's own files | `files` (the path gets a type of its own) |
+   | Files that keep a type of their own, such as a database | `types` |
+   | A service as a client, or the journal | `connect` or `logs`, if selsudo knows the name |
+   | Anything else | The interface's name under `policy` |
+
+   Some denials are on purpose: `/etc/nsswitch.conf` (the role guard: `ls` shows user ids instead of names),
+   and whatever `generate` refuses.
+
+4. Generate, review and deploy as usual.
 
 ## 3. Generate
 
@@ -555,6 +624,8 @@ It changes nothing. It reports (exit code 1 on any ERROR):
 | A full-root role (`full_root`) | Root apart from its deny paths, and it can still reach them other ways: start a command outside the role (`systemd-run`, a cron job, a service it writes), read the raw disk, load a kernel module. Each leaves a trace (audit log, unit, job), and plain sudo would give the paths away without one | Use `files` roles where you can; full root with exceptions for those who need root anyway. Keep the deny list to what matters most |
 | A role file built with `generate --force` | The role gets what the refusal was about, often root outside the role (`/etc/shadow`: password hashes; `/etc(/.*)?`: every root-only file in `/etc`). The flag applies to every warning of the run, and nothing in the role file shows it | Read the WARNING lines at every build; `check` reports each forced exception on the server. Do not make `--force` the default in a publishing script |
 | A member removed from a role group in LDAP (SSSD) | Keeps the role login, and may keep the sudo role, until SSSD's cache expires (`entry_cache_timeout`, default 90 min). Never unrestricted root | `sss_cache -E` on the servers after removing someone, or a lower `entry_cache_timeout` |
+| `policy` in a role file | The role gets whatever the named platform interfaces allow. selsudo checks only that they exist, and refuses risky kinds by name, which catches obvious mistakes but is no boundary (section 2) | Read them in the review; `generate` warns about every role with `policy` at each build. The guards are constraints and still hold |
+| Sudo rules of service and automation accounts (backup, monitoring, CI agents, configuration management) | Not limited. selsudo maps people who log in; an agent that runs as a service never does | Outside selsudo: the service's own SELinux domain, or a capability in its systemd unit instead of sudo. Watch vendor rules for `*` in a path others can write to, such as `/tmp`: that is root |
 
 Groups from LDAP through SSSD work like local groups (secondary and primary group, verified on Rocky 9 and
 10, `tests/live/sssd.sh`). With LDAP unreachable SSSD answers from its cache and members stay confined;

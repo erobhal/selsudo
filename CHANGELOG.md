@@ -2,6 +2,24 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.0] - 2026-12-17
+
+### Added
+
+- `policy:` in a role file: names of the platform's own policy interfaces, each called with the role's
+  domain. The way out for what `files`, `services`, `connect`, `logs` and `types` do not cover, without a new
+  selsudo release. `audit2allow -R` suggests the names from the role's denials (README section 2, "When a
+  role is denied something"). `generate` checks that each exists in the target and refuses by name, unless
+  `--force`, interfaces that take the role out of its domain, reach SELinux itself, change generic system
+  files, reach everything of a kind (`files_read_all_files`) or reach secrets: a check against obvious
+  mistakes, not a boundary. It warns about every role with `policy` at each build, and the check file lists
+  them. The guards are constraints and hold whatever the interfaces allow.
+
+### Changed
+
+- README: selsudo is for people who log in. Service and automation accounts that call sudo themselves
+  (backup, monitoring and CI agents, configuration management) are outside it.
+
 ## [0.10.0] - 2026-12-17
 
 ### Added
