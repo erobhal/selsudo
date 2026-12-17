@@ -400,7 +400,8 @@ def test_logs_journal_uses_the_platform_interfaces_in_the_role_domain():
     assert "# read the journal\njournalctl_exec(operator_t)\nlogging_read_generic_logs(operator_t)\n" \
            "logging_read_syslog_pid(operator_t)\nlogging_mmap_journal(operator_t)\n" \
            "logging_watch_generic_log_dirs(operator_t)\nlogging_watch_journal_dir(operator_t)\n" \
-           "init_search_var_lib_dirs(operator_t)\ninit_read_var_lib_files(operator_t)\n" in te
+           "init_search_var_lib_dirs(operator_t)\ninit_mmap_read_var_lib_files(operator_t)\n" \
+           "fs_getattr_tmpfs(operator_t)\n" in te
     # Never the platform's journalctl_t: it is no role domain, and runs a shell from the pager.
     assert "journalctl_run" not in te and "journalctl_domtrans" not in te
     assert any("every var_log_t file" in n for n in notes)

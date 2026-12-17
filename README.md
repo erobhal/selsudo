@@ -153,7 +153,7 @@ roles:
   interfaces: read the journal (`logging_read_generic_logs`, `logging_read_syslog_pid`,
   `logging_mmap_journal`), follow it with `-f` (`logging_watch_generic_log_dirs`, `logging_watch_journal_dir`)
   and read systemd's message catalog in `/var/lib/systemd` (`init_search_var_lib_dirs`,
-  `init_read_var_lib_files`). Read only: `journalctl --vacuum-*` and the like are denied. The journal files
+  `init_mmap_read_var_lib_files`), and see the file system of `/run` (`fs_getattr_tmpfs`). Read only: `journalctl --vacuum-*` and the like are denied. The journal files
   share the type `var_log_t` with other logs, so the role reads every `var_log_t` file, `/var/log/messages`
   and `/var/log/secure` too, and the catalog's type also covers the timer stamps and, on Rocky 9, the random
   seed (section 6).
