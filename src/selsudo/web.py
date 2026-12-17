@@ -83,6 +83,7 @@ roles:
     services:
       - {unit: webshop.service, allow: [start, stop, reload, status]}
     connect: [postgresql]            # use a service as a client (optional)
+    logs: [journal]                  # sudo journalctl (optional)
     commands:                        # what members may run through sudo
       - /usr/bin/less
       - /usr/bin/vi
@@ -135,6 +136,9 @@ def help_page(group_hint: str = GROUP_HINT) -> str:
         "a shell (<code>vi</code>, <code>less</code>) give one, but still inside the role.</p>"
         "<p><code>connect</code> lets the role use a service as a client, by name: today "
         "<code>postgresql</code> (its socket, never the database's files).</p>"
+        "<p><code>logs</code> lets the role read logs, by name: today <code>journal</code>, which adds "
+        "<code>sudo journalctl</code>. Read only, but every log: the journal shares its type with "
+        "<code>/var/log/messages</code> and <code>/var/log/secure</code>.</p>"
         "<p><code>types</code> gives files of an existing SELinux type as they are, wherever they are, for "
         "example <code>{type: postgresql_db_t, access: manage, paths: [/data/pgsql]}</code>. The role gets "
         "every file of that type on the server. <code>paths</code> only lets it reach them; nothing is "

@@ -386,6 +386,33 @@ def test_connect_needs_the_service_types_in_the_target():
         gen(FakeLookup(), CONNECT_DATA)
 
 
+# logs: (0.10.0)
+
+LOGS_DATA = {"name": "ops", "roles": {"operator": {
+    "group": "operators", "services": [{"unit": "nginx.service", "allow": ["start", "stop", "status"]}],
+    "logs": ["journal"], "commands": []}}}
+JOURNAL_TYPES = {("type", t) for t in ("journalctl_exec_t", "var_log_t", "syslogd_var_run_t")}
+
+
+def test_logs_journal_uses_the_platform_interfaces_in_the_role_domain():
+    files, notes = gen(FakeLookup(existing=JOURNAL_TYPES), LOGS_DATA)
+    te = files["policy/selsudo_ops.te"]
+    assert "# read the journal\njournalctl_exec(operator_t)\nlogging_read_generic_logs(operator_t)\n" \
+           "logging_read_syslog_pid(operator_t)\n" in te
+    # Never the platform's journalctl_t: it is no role domain, and runs a shell from the pager.
+    assert "journalctl_run" not in te and "journalctl_domtrans" not in te
+    assert any("every var_log_t file" in n for n in notes)
+    roles = json.loads(files["check/selsudo_ops.json"])["roles"]
+    assert roles[0]["logs"] == ["journal"]
+    assert roles[0]["commands"][-1] == "/usr/bin/journalctl"
+    assert "/usr/bin/journalctl\n" in files["sudoers/selsudo_ops"]
+
+
+def test_logs_needs_the_journal_types_in_the_target():
+    with pytest.raises(GenerateError, match="logs/0: journal: no type journalctl_exec_t"):
+        gen(FakeLookup(), LOGS_DATA)
+
+
 # types: (0.9.0)
 
 def types_data(*entries):

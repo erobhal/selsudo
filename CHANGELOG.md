@@ -2,6 +2,16 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `logs:` in a role file: logs the role may read. The first is `journal`: `/usr/bin/journalctl` in the
+  command list, run in the role's domain with read access to the journal through the platform's interfaces.
+  Read only, and every `var_log_t` file, as the journal shares that type. A mapped member had no journal at
+  all before: the login domain may not read it, also in the group `systemd-journal` (found in the lab on
+  2026-12-17).
+
 ## [0.9.0] - 2026-12-15
 
 ### Changed
