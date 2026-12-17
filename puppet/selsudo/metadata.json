@@ -1,6 +1,6 @@
 {
   "name": "erobhal-selsudo",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "author": "erobhal",
   "summary": "Deploys the output of selsudo generate with Puppet resources only (no scripts, no exec of its own)",
   "license": "MIT",

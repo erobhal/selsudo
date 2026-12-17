@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-17
 
 ### Added
 
@@ -10,9 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   command list, run in the role's domain with read access to the journal through the platform's interfaces.
   Read only, and every `var_log_t` file, as the journal shares that type. `-f` and systemd's message catalog
   work too (the catalog's type, `init_var_lib_t`, also holds the timer stamps, and on Rocky 9 the random
-  seed). A mapped member had no journal at
-  all before: the login domain may not read it, also in the group `systemd-journal` (found in the lab on
-  2026-12-17).
+  seed). A mapped member had no journal at all before: the login domain may not read it, also in the group
+  `systemd-journal` (found in the lab on 2026-12-17). Live tested on Rocky 9 and 10 (pager, `-f`, `-x`;
+  `--vacuum-*` denied).
 
 ## [0.9.0] - 2026-12-15
 
