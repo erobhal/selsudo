@@ -36,6 +36,12 @@ SELinux does the limiting. selsudo makes it practical to use:
 What it does not do: it does not record sessions or manage passwords (other tools do, and work alongside it),
 and a few people still need full root. Section 6 lists the gaps we know of.
 
+It is made for people who log in and use sudo. Service and automation accounts that call sudo themselves, such
+as backup, monitoring and CI agents or configuration management, are outside it. An agent that runs as a
+service never logs in, so no group mapping applies to it. The platform's own means fit it better: the service's
+own SELinux domain, or a capability in its systemd unit instead of sudo. An automation account that logs in over
+SSH could be mapped like a person, but that has not been tested.
+
 ## Introducing it
 
 SELinux is often turned off, so the [implementation guide](docs/implementation-guide.md) starts before
@@ -555,6 +561,7 @@ It changes nothing. It reports (exit code 1 on any ERROR):
 | A full-root role (`full_root`) | Root apart from its deny paths, and it can still reach them other ways: start a command outside the role (`systemd-run`, a cron job, a service it writes), read the raw disk, load a kernel module. Each leaves a trace (audit log, unit, job), and plain sudo would give the paths away without one | Use `files` roles where you can; full root with exceptions for those who need root anyway. Keep the deny list to what matters most |
 | A role file built with `generate --force` | The role gets what the refusal was about, often root outside the role (`/etc/shadow`: password hashes; `/etc(/.*)?`: every root-only file in `/etc`). The flag applies to every warning of the run, and nothing in the role file shows it | Read the WARNING lines at every build; `check` reports each forced exception on the server. Do not make `--force` the default in a publishing script |
 | A member removed from a role group in LDAP (SSSD) | Keeps the role login, and may keep the sudo role, until SSSD's cache expires (`entry_cache_timeout`, default 90 min). Never unrestricted root | `sss_cache -E` on the servers after removing someone, or a lower `entry_cache_timeout` |
+| Sudo rules of service and automation accounts (backup, monitoring, CI agents, configuration management) | Not limited. selsudo maps people who log in; an agent that runs as a service never does | Outside selsudo: the service's own SELinux domain, or a capability in its systemd unit instead of sudo. Watch vendor rules for `*` in a path others can write to, such as `/tmp`: that is root |
 
 Groups from LDAP through SSSD work like local groups (secondary and primary group, verified on Rocky 9 and
 10, `tests/live/sssd.sh`). With LDAP unreachable SSSD answers from its cache and members stay confined;
