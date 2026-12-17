@@ -1,9 +1,11 @@
 # Implementation guide: central logging, SELinux and selsudo
 
-Draft, 2026-12-14. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
+Draft, 2026-12-17. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
 (`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 5 (enforcing mode) is tested on all three, and step 6
-(containers) on `admin01`. Part 2 step 4
-uses a command that is not in a release yet. Part 3 (selsudo) is being written: steps 1–6 are tested on `admin01`, steps 7–9 on `web01`: the webadmins role replaces their sudo rule. Tested with selsudo 0.8.2.
+(containers) on `admin01`. Part 2 step 4 uses a command that is not in a release yet. Part 3 (selsudo) is being
+written: steps 1–6 are tested on `admin01`, steps 7–9 on `web01` (the webadmins role replaces their sudo rule,
+selsudo 0.8.2), step 10 on `db01` (the dbadmins role replaces the root part of theirs, selsudo 0.9.0), and
+step 11 on both (the operators role with the journal, selsudo 0.10.0). The rule of auditors is not done yet.
 
 ## About this guide
 
@@ -2344,8 +2346,195 @@ Use `--no-ask-password` with `systemctl` in a role: from 0.9.0 every service com
 with and without it. Commands with other arguments, such as `status nginx --no-pager`, are refused by sudo, as
 before.
 
-The old rule `%dbadmins DBSERVERS=(root) POSTGRES` can now go, the same way as in step 9. `(postgres) ALL` may
-stay: it runs in `dbadmin_t`.
+#### Remove the root part of the old rule
+
+**Why.** The role does all that `systemctl * postgresql` was there for. Left in place, the old rule still lets sudo
+start `systemctl edit postgresql` as root; only the role domain stops it. `(postgres) ALL` stays: it runs in
+`dbadmin_t`.
+
+**Do this.** As in step 9, in `hiera/common.yaml` of the control repository: remove the line
+`Cmnd_Alias POSTGRES ...` from `aliases` and the line `%dbadmins DBSERVERS=(root) POSTGRES` from `dbadmins`. Keep
+`Host_Alias DBSERVERS`: `(postgres) ALL` uses it. The result:
+
+```yaml
+  aliases:
+    priority: 10
+    content:
+      - 'Host_Alias DBSERVERS  = db01, db01.example.com'
+  ...
+  # dbadmins: the root part (systemctl * postgresql) is replaced by the selsudo role db.
+  dbadmins:
+    priority: 30
+    content:
+      - '%dbadmins DBSERVERS=(postgres) ALL'
+```
+
+Push to a branch, run it with `--noop` on `db01`, merge, and run Puppet. `saz/sudo` rewrites `10_aliases` and
+`30_dbadmins`; neither file goes away.
+
+**Check.** On `db01`, as an administrator, and then as `carol` with a new login:
+
+```bash
+sudo -l -U carol                                     # (postgres) ALL, and the rule with ROLE=dbadmin_r
+sudo systemctl --no-ask-password reload postgresql   # as carol: the role
+sudo systemctl edit postgresql                       # as carol: refused by sudo
+sudo -u postgres psql -c 'select current_user'       # as carol: postgres
+```
+
+**Result in the lab (2026-12-16).** `--noop` listed the content of `10_aliases` and `30_dbadmins`, each with one
+line less, and nothing else. After the run, `sudo -l -U carol` listed `(postgres) ALL` and the role's rule. As
+`carol`:
+
+| Command | Result |
+|---|---|
+| `sudo systemctl --no-ask-password reload postgresql` | Reloaded, in `dbadmin_t`, no AVC records and no message |
+| `sudo systemctl edit postgresql` | `command not allowed` in `/var/log/secure`: no rule gives it any more |
+| `sudo -u postgres psql -c 'select current_user'` | `postgres`, in `dbadmin_t`; only the `nsswitch.conf` denial |
+
+### Step 11: A role for operators, with the journal
+
+*Tested in the lab on 2026-12-16 and 2026-12-17 (selsudo 0.9.0, then the code of 0.10.0), on `web01` (Rocky 9)
+and `db01` (Rocky 10).*
+
+**Why.** The operators' sudo rule today is:
+
+```text
+%operators ALL=(root) /usr/bin/systemctl restart *, /usr/bin/journalctl
+```
+
+`restart *` matches every unit on the server: `sshd`, `auditd`, `rsyslog` and `sssd` too. Whoever restarts
+`auditd` or `rsyslog` after changing their configuration can silence the logging, and a unit that runs a script
+someone can write to is a way to root. `journalctl` as root opens a pager, and `!sh` in the pager is a root shell.
+What the operators need is to restart the application services and read their logs.
+
+| Part | With selsudo |
+|---|---|
+| `systemctl restart *` | A role with a list of services. selsudo has no `restart` of its own: `start` and `stop` together give it, so the operators may also stop the services. There is no `*`: every service is named |
+| `journalctl` | `logs: [journal]` (selsudo 0.10.0): `sudo journalctl` in the role domain, which may read the journal and nothing else of the logs |
+
+One role file can go on both servers. A unit that does not exist on a server does no harm there: `selsudo check`
+reports it as not existing yet. `dave`, the only member, is in no other role group.
+
+**Do this.**
+
+1. On `admin01`, fetch selsudo 0.10.0 (`cd ~/selsudo && git fetch --tags && git checkout v0.10.0`). `logs:` is
+   new in 0.10.0.
+
+2. In the role repository, on a branch, write the role file:
+
+   ```bash
+   cd ~/prodlab-selsudo
+   git switch main
+   git pull
+   git switch -c operators
+   cat > roles/ops.yaml <<'EOF'
+   # Application services on web01 and db01. Replaces the sudo rule for %operators (systemctl restart *).
+   # A unit that is missing on a server does no harm there.
+   name: ops
+   roles:
+     operator:
+       group: operators
+       description: Starts, stops, restarts and shows the application services
+       services:
+         - {unit: nginx.service, allow: [start, stop, status]}
+         - {unit: exampleapp.service, allow: [start, stop, status]}
+         - {unit: postgresql.service, allow: [start, stop, status]}
+       logs: [journal]
+       commands: []
+   EOF
+   ```
+
+3. Generate all role files for both releases, as in step 10, item 2, now with three files
+   (`web.yaml`, `db.yaml`, `ops.yaml`). Copy `out` to the role repository and look at `git status --short`:
+   new files (`A`) for `ops`, and `out/roles.list` changed. If you moved to 0.10.0 in item 1, every generated file
+   changes as well (the version): see *Updating selsudo* below.
+
+4. Review the pull request:
+
+   | Question | Where to look | Expected |
+   |---|---|---|
+   | What the role gives | `roles/ops.yaml` | Three services, the journal |
+   | The sudo commands | `out/el10/sudoers/selsudo_ops` | `Defaults:%operators role=operator_r, type=operator_t` first, then `systemctl start/stop/restart/status` for the three services, with and without `.service` and `--no-ask-password`, and `/usr/bin/journalctl` last |
+   | Relabeled | `"relabel"` in `out/el10/check/selsudo_ops.json` | Only units that have no specific type of their own. In the lab: `exampleapp.service`, which gets `selsudo_exampleapp_unit_t`; `nginx` and `postgresql` keep theirs |
+   | The journal | `out/el10/policy/selsudo_ops.te`, near the end | `journalctl_exec`, `logging_read_generic_logs` and the other `logging_*` lines for `operator_t`. No `write` or `unlink` on `var_log_t`, and no transition to `journalctl_t` |
+   | Forced | `"forced"` in the same file | `[]` |
+
+   In the lab the sudoers file was the same for `el9` and `el10`.
+
+5. Copy the output to the control repository (step 7, *Later role changes*). Then, on a branch, give both
+   servers the role, in `hiera/nodes/web01.example.com.yaml` and `hiera/nodes/db01.example.com.yaml`:
+
+   ```yaml
+   profile::selsudo::roles:
+     web: present        # on web01; db: present on db01
+     ops: present
+   ```
+
+6. Take a snapshot of `web01` and `db01` (step 10, item 6), and run Puppet with `--noop` on both. In the lab only
+   `Selsudo::Roles[ops]` was listed: the module `selsudo_ops`, `operator_u`'s contexts file, the check file,
+   `Selinux_login[%operators]`, the sudoers file, and `restorecon` of `exampleapp.service` followed by
+   `systemctl daemon-reload`.
+
+7. Merge, and run Puppet on both servers twice (the second run changes nothing). Leave the old rule for now.
+
+8. Log in as `dave` with a new login, on each server:
+
+   ```bash
+   ssh dave@web01
+   id -Z                                                 # operator_u:selsudo_login_r:selsudo_login_t
+   sudo systemctl --no-ask-password restart nginx        # the role (exampleapp on web01, postgresql on db01)
+   sudo systemctl --no-ask-password restart sshd         # the old rule still lets sudo run it
+   sudo journalctl -u nginx -n 20                        # the role's journal
+   sudo journalctl -f -u nginx                           # waits for new lines; Ctrl+C
+   sudo journalctl --vacuum-time=1s                      # should be refused
+   ```
+
+**Result in the lab (2026-12-17).** With a new login, as `dave`:
+
+| Command | Result |
+|---|---|
+| `id -Z` | `operator_u:selsudo_login_r:selsudo_login_t` |
+| `restart nginx`, `exampleapp`, `postgresql` | Restarted, in `operator_t`; the journal shows the restarts |
+| `restart sshd` | `Access denied`, and a `USER_AVC` `{ start }` on `sshd_unit_file_t`. The old rule still matches, but the Defaults line runs it in `operator_t`, so `restart *` has lost its teeth before it is removed |
+| `sudo journalctl -u nginx`, in the pager | Works; scrolling and searching in `less` too |
+| `sudo journalctl -f` | Waits for new lines |
+| `sudo journalctl --vacuum-time=1s` | Refused: the role may read the journal, not change it |
+| `status nginx`, `status postgresql` | Works, with the log lines. In an earlier round `search` in `/proc` of the service's processes was denied too |
+| AVC records left after the last round | `getattr` on the file system of `/` (`fs_t`, journalctl's `statfs`), two per server, harmless and gone in 0.10.0 (the lab ran the commit before it); on `db01` `read` on `/etc/nsswitch.conf`, on purpose, as in step 10 |
+| `status nginx --no-pager` | Refused by sudo: the list has `status nginx` with no further arguments |
+
+Commands without `--no-ask-password` work too, but leave two harmless denials each: systemctl tries to start
+its password agent.
+
+**What was tried first.** The first round, on 2026-12-16, had no `logs:` (selsudo 0.9.0). Then `sudo journalctl`
+in the role was refused (`execute` on `journalctl_exec_t`), and `systemctl status` showed no log lines. The next
+idea was to let `dave` read the journal without sudo, as a member of the group `systemd-journal`. That did not
+work either: on `db01` journalctl said `No journal files were opened due to insufficient permissions`, and on
+`web01` it printed nothing. The permissions on the files were right; SELinux kept `selsudo_login_t` out of
+`/var/log/journal` (`var_log_t`), and without AVC records, because selsudo's own policy hides denied directory
+reads in the login domain (`dontaudit`). `semodule -DB` shows them. So the journal became a role key, and that
+is 0.10.0. A member of a mapped group reads logs through a role, not as themselves.
+
+#### Remove the old rule
+
+**Do this.** As in step 9: in `hiera/common.yaml` of the control repository, remove the `operators` entry under
+`sudo::configs`, all four lines:
+
+```yaml
+  operators:
+    priority: 40
+    content:
+      - '%operators ALL=(root) /usr/bin/systemctl restart *, /usr/bin/journalctl'
+```
+
+Keep `operators` in `profile::sssd::allow_groups`: the members still log in. Push to a branch, run it with
+`--noop` on both servers (only `File[40_operators]` is removed), merge, and run Puppet twice.
+
+**Check.** As an administrator: `sudo -l -U dave` lists only the role's rule, with `ROLE=operator_r`, and
+`/usr/bin/journalctl` last. `semanage login -l` still maps `%operators` to `operator_u`.
+
+**Result in the lab (2026-12-17).** As expected, on both servers. The first run removed
+`/etc/sudoers.d/40_operators`, and the second changed nothing.
 
 ### Updating selsudo
 
