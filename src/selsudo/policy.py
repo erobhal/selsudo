@@ -80,13 +80,14 @@ CONNECT_RULES = {
 # and init_var_lib_t holds the message catalog (/var/lib/systemd/catalog/database), which journalctl maps:
 # without it journalctl prints "Failed to find catalog entry" for every entry with a message ID. That type
 # also has the timer stamps, and on Rocky 9 the random seed (/var/lib/systemd/random-seed; random_seed_t on
-# Rocky 10). fs_getattr_tmpfs: journalctl checks the file system of /run (statfs), nothing in it.
+# Rocky 10). fs_getattr_tmpfs, fs_getattr_xattr_fs: journalctl checks the file systems of /run and /
+# (statfs), nothing in them.
 LOG_RULES = {
     "journal": (("journalctl_exec_t", "var_log_t", "syslogd_var_run_t", "init_var_lib_t"),
                 ("journalctl_exec({d})", "logging_read_generic_logs({d})", "logging_read_syslog_pid({d})",
                  "logging_mmap_journal({d})", "logging_watch_generic_log_dirs({d})",
                  "logging_watch_journal_dir({d})", "init_search_var_lib_dirs({d})",
-                 "init_mmap_read_var_lib_files({d})", "fs_getattr_tmpfs({d})")),
+                 "init_mmap_read_var_lib_files({d})", "fs_getattr_tmpfs({d})", "fs_getattr_xattr_fs({d})")),
 }
 
 

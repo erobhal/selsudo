@@ -237,6 +237,7 @@ def test_logs_journal_compiles_and_reads_only(tmp_path):
     assert allowed("init_var_lib_t", "file", "map")     # journalctl maps the catalog (second live test)
     assert not allowed("init_var_lib_t", "file", "write")
     assert allowed("tmpfs_t", "filesystem", "getattr")
+    assert allowed("fs_t", "filesystem", "getattr")     # statfs on / (third live test)
     for perm in ("write", "unlink", "append", "setattr"):
         assert not allowed("var_log_t", "file", perm), perm
     assert not allowed("var_log_t", "dir", "remove_name")
