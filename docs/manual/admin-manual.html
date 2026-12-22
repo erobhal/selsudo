@@ -5,6 +5,7 @@
 <title>selsudo Administrator Manual</title>
 <meta name="author" content="selsudo contributors">
 <meta name="description" content="What selsudo does, how every part fits together, and how to run it">
+<meta name="running-header" content="selsudo 0.11.0 · Administrator Manual">
 <style>
 html { font-family: Carlito, Calibri, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #1B232E; }
 h1, h2, h3 { font-family: Caladea, Cambria, serif; color: #1F2A37; }
@@ -37,7 +38,9 @@ selsudo contributors
   <li><a href="#request">What happens when a member works</a></li>
   <li><a href="#journey">From role file to server</a></li>
   <li><a href="#requirements">Requirements</a></li>
-  <li><a href="#rolefile">Writing a role file</a> (<a href="#force">overriding a refusal</a>)</li>
+  <li><a href="#rolefile">Writing a role file</a> (<a href="#more-access">connect, logs, types and policy</a>,
+      <a href="#force">overriding a refusal</a>, <a href="#other-rules">other sudo rules</a>,
+      <a href="#denied">when a role is denied something</a>)</li>
   <li><a href="#generate">Generating the policy</a></li>
   <li><a href="#puppet">Deploying with Puppet</a></li>
   <li><a href="#manual">Deploying without Puppet</a></li>
@@ -61,15 +64,23 @@ selsudo contributors
 <p>This manual is for administrators who run selsudo. It explains what selsudo does on a server, what its parts
 are, how they get there and in what order, and how to check them. Every file name, output and order shown here
 was taken
-from a real installation on Rocky Linux 9 made with the Puppet module, unless the text says otherwise.</p>
+from a real installation on Rocky Linux 9 made with the Puppet module, unless the text says otherwise. Where
+versions 0.9.0 to 0.11.0 changed what is written, the text shown is what version 0.11.0 generates in the build
+container, and the text says so.</p>
 <p>It also covers setting things up: requirements, writing role files, generating, deploying with or without
 Puppet, everyday changes and removal. For a short reference, see the repository's <code>README.md</code>. The
 design decisions, and the reasons for them, are in <code>docs/DESIGN.md</code>.</p>
+<p>selsudo is for people who log in and use sudo. Service and automation accounts that call sudo themselves, such as
+backup, monitoring and CI agents or configuration management, are outside it: an agent that runs as a service
+never logs in, so no group mapping applies to it. Limit those with the service's own SELinux domain, or with a
+capability in its systemd unit instead of sudo.</p>
 <h2>Conventions</h2>
 <ul>
   <li>The examples use the role file <code>myapp</code> with the roles <code>appadmin</code>, <code>applog</code>
       and the full-root role <code>ops</code>, the groups <code>myapp-admins</code>, <code>myapp-logreaders</code>
-      and <code>ops-admins</code>, and the accounts <code>alice</code>, <code>bob</code> and <code>frank</code>.</li>
+      and <code>ops-admins</code>, and the accounts <code>alice</code>, <code>bob</code> and <code>frank</code>. A second role file,
+      <code>db</code> with the role <code>dbadmin</code> and the group <code>dbadmins</code>, shows the keys that
+      <code>myapp</code> does not use.</li>
   <li><code>el9</code> and <code>el10</code> are the two target platforms, Rocky Linux 9 and 10. Other RHEL 9 and
       10 compatible distributions should behave the same, but are not tested. To use something else, see "Other
       operating systems" in chapter 6.</li>
@@ -107,6 +118,9 @@ may only touch <code>/etc/myapp</code> can only touch <code>/etc/myapp</code>. s
   <li>A sudoers rule per group runs commands as root, but in the role's domain:
       <code>%myapp-logreaders ALL=(root) ROLE=applog_r TYPE=applog_t SELSUDO_MYAPP_APPLOG</code>, where the
       alias holds the commands the role file lists.</li>
+  <li>A <code>Defaults</code> line per group, <code>Defaults:%myapp-logreaders role=applog_r, type=applog_t</code>,
+      runs every other sudo rule of the members in the role too: your own rules, rules from LDAP, rules of other
+      groups they are in (chapter 7, "Other sudo rules of role members").</li>
 </ol>
 <p>SELinux is what actually enforces the limits. The command list adds a second restriction and shows what
 members are expected to run. If a role has no list, or is a full-root role, the rule says <code>ALL</code>.
@@ -114,8 +128,9 @@ Members can then run any command as root, but still only within the role.</p>
 <h2>Two kinds of role</h2>
 <table>
   <tr><th style="width:24%">Kind</th><th style="width:38%">In the role file</th><th>What root may do</th></tr>
-  <tr><td><b>Allow-list role</b> (the usual kind)</td><td><code>files:</code> and <code>services:</code></td>
-      <td>Only the listed paths and services. Everything else is denied.</td></tr>
+  <tr><td><b>Allow-list role</b> (the usual kind)</td><td><code>files:</code>, <code>services:</code>, <code>connect:</code>, <code>logs:</code>, <code>types:</code>,
+      <code>policy:</code></td>
+      <td>Only what is listed. Everything else is denied.</td></tr>
   <tr><td><b>Full-root role</b></td><td><code>full_root: true</code> and <code>deny:</code>,
       <code>deny_types:</code> or both</td>
       <td>Everything root may do, apart from the listed paths and types; and it may not switch SELinux off or load a
@@ -125,7 +140,8 @@ Members can then run any command as root, but still only within the role.</p>
 is for people who need root anyway, when you still want to keep a few very sensitive files away from them.</p>
 <h2>What does not change</h2>
 <ul>
-  <li>sudo, PAM, SSH and your directory (LDAP, IdM, AD through SSSD, or local groups) stay as they are.</li>
+  <li>sudo itself, PAM, SSH and your directory (LDAP, IdM, AD through SSSD, or local groups) stay as they are. The
+      sudo rules you already have stay too, but for members of a role group they now run in the role.</li>
   <li>Accounts outside the role groups are not affected: they log in as before (<code>unconfined_u</code>).</li>
   <li>Root's own logins, services and cron jobs are not affected.</li>
   <li>No daemon, agent or script of selsudo's own runs on the servers.</li>
@@ -199,8 +215,9 @@ lose track.</p>
   <tr><td><code>/etc/sudoers.d/selsudo</code></td><td>sudoers file</td><td>One line:
       <code>#includedir /etc/selsudo/sudoers.d</code>.</td></tr>
   <tr><td><code>/etc/selsudo/sudoers.d/selsudo_myapp_appadmin_myapp_admins</code></td><td>sudoers file, one per
-      group</td><td>The rule <code>%myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL</code>; with a
-      <code>commands</code> list, a <code>Cmnd_Alias</code> line and the alias in place of <code>ALL</code>.</td></tr>
+      group</td><td>The line <code>Defaults:%myapp-admins role=appadmin_r, type=appadmin_t</code> and the rule
+      <code>%myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL</code>; with a <code>commands</code> list,
+      a <code>Cmnd_Alias</code> line and the alias in place of <code>ALL</code>.</td></tr>
   <tr><td><code>/etc/selsudo/selsudo_myapp.json</code></td><td>JSON file (check file)</td><td>What the role file
       produced: roles, groups, users, labels. Read by Puppet when the catalog is compiled, and by
       <code>check</code>.</td></tr>
@@ -269,6 +286,11 @@ appadmin_u:appadmin_r:appadmin_t:s0-s0:c0.c1023</pre>
 <code>appadmin_r</code> and domain <code>appadmin_t</code>. sudo does this through its helper <code>sesh</code>,
 which is why the role domains may read <code>/etc/sudo.conf</code> (it has the type
 <code>selsudo_sudo_conf_t</code> while selsudo is installed).</p>
+<p>The <code>sudo -l</code> output is shortened. Since 0.9.0 the <code>Defaults</code> entries it lists above the
+rules also include <code>role=appadmin_r, type=appadmin_t</code>.</p>
+<p>A rule without <code>ROLE=</code>, such as <code>%myapp-admins ALL=(postgres) ALL</code>, gets the role from the
+group's <code>Defaults</code> line: <code>sudo -u postgres id -Z</code> shows <code>appadmin_t</code> as well. Without
+that line it would run in the login domain, which sudo may not enter, and fail.</p>
 <h2>3. Every access is decided by SELinux</h2>
 <pre>$ sudo cat /etc/myapp/app.conf
 conf
@@ -441,19 +463,28 @@ roles:
   <tr><td><code>description</code></td><td>no</td><td>One line of text, written into the module as a comment.</td></tr>
   <tr><td><code>files</code></td><td>allow-list roles</td><td>A list of <code>{path, access}</code>.</td></tr>
   <tr><td><code>services</code></td><td>allow-list roles</td><td>A list of <code>{unit, allow}</code>.</td></tr>
+  <tr><td><code>connect</code></td><td>no (allow-list roles)</td><td>Services the role may use as a client, by
+      name. selsudo knows <code>postgresql</code>. See below.</td></tr>
+  <tr><td><code>types</code></td><td>no (allow-list roles)</td><td>A list of <code>{type, access, paths}</code>: files
+      of an existing SELinux type, as they are. See below.</td></tr>
+  <tr><td><code>logs</code></td><td>no (allow-list roles)</td><td>Logs the role may read, by name. selsudo knows
+      <code>journal</code>. See below.</td></tr>
+  <tr><td><code>policy</code></td><td>no (allow-list roles)</td><td>Names of the platform's own policy interfaces,
+      for what the other keys do not cover. See below.</td></tr>
   <tr><td><code>commands</code></td><td>no (allow-list roles)</td><td>The programs members may run through sudo,
       optionally with fixed arguments. Without it the sudoers rule says <code>ALL</code> and
       <code>generate</code> warns. See below.</td></tr>
-  <tr><td><code>full_root</code></td><td>no</td><td><code>true</code> for a full-root role. It then has no
-      <code>files</code>, <code>services</code> or <code>commands</code>.</td></tr>
+  <tr><td><code>full_root</code></td><td>no</td><td><code>true</code> for a full-root role. Apart from
+      <code>group</code> and <code>description</code>, it then has only the two keys below.</td></tr>
   <tr><td><code>deny</code></td><td>full-root roles</td><td>Paths the role may not touch.</td></tr>
   <tr><td><code>deny_types</code></td><td>full-root roles</td><td>Existing SELinux types the role may not touch, also in
       files made later (for example <code>user_tmp_t</code>). A full-root role needs <code>deny</code>,
       <code>deny_types</code> or both.</td></tr>
 </table>
-<p>An allow-list role must grant at least one file or service. A list key left empty (<code>files</code>,
-<code>services</code>, <code>deny</code>, <code>deny_types</code> or <code>commands</code> with nothing after it, which
-YAML reads as null) is an error, not an empty list; write <code>[]</code> for an empty list.</p>
+<p>An allow-list role must grant something: at least one entry under <code>files</code>, <code>services</code>,
+<code>connect</code>, <code>logs</code>, <code>types</code> or <code>policy</code>. A full-root role may have none of
+these, nor <code>commands</code>. A list key left empty (<code>files:</code> with nothing after it, which YAML reads
+as null) is an error, not an empty list; write <code>[]</code> for an empty list.</p>
 <h2>Paths</h2>
 <ul>
   <li>Literal: letters, digits and <code>. _ @ + -</code> between slashes. No wildcards, no <code>.</code> or
@@ -512,8 +543,13 @@ own.</p>
   <li>The <code>systemctl</code> commands of <code>services</code> are added automatically, with and without
       <code>.service</code> (<code>systemctl start myapp.service</code> and <code>systemctl start myapp</code>),
       and <code>restart</code> when both <code>start</code> and <code>stop</code> are allowed. A role with only
-      services may write <code>commands: []</code>. An empty <code>commands:</code> (null) is an error: it could
+      services may write <code>commands: []</code>. <code>logs: [journal]</code> adds
+      <code>/usr/bin/journalctl</code> in the same way. An empty <code>commands:</code> (null) is an error: it could
       easily be meant as "no list", which would mean <code>ALL</code>.</li>
+  <li>Each <code>systemctl</code> command is also listed with <code>--no-ask-password</code>. Without that option
+      <code>systemctl</code> starts its password agent, which the role may not run, and prints <code>Permission
+      denied</code> although the action succeeded. <code>sudo systemctl --no-ask-password reload myapp</code> shows no
+      error.</li>
   <li>With a list, <code>systemctl enable</code> and <code>disable</code> work through sudo only for the role's
       own units. Without one, a role with services can switch any unit on or off at boot (systemd does not ask
       SELinux there).</li>
@@ -522,6 +558,91 @@ own.</p>
       <code>systemctl enable</code> of any unit included.</li>
   <li>Check what a member may run on a server: <code>sudo -l -U &lt;account&gt;</code> as root.</li>
 </ul>
+<h2 id="more-access">More than files and services: connect, logs, types and policy</h2>
+<p>Four more keys give an allow-list role access that <code>files</code> and <code>services</code> cannot describe.
+This role file uses three of them. Its members run PostgreSQL, use the database as <code>postgres</code>, read the
+journal and look after the database files on <code>/data/pgsql</code>:</p>
+<pre>name: db                                     # module selsudo_db
+roles:
+  dbadmin:
+    group: dbadmins
+    description: Runs PostgreSQL and looks after its files
+    services:
+      - {unit: postgresql.service, allow: [start, stop, reload, status]}
+    connect: [postgresql]                    # psql may connect to the server's socket
+    logs: [journal]                          # sudo journalctl
+    types:                                   # the database files, where they are
+      - {type: postgresql_db_t, access: manage, paths: [/data/pgsql]}
+    commands: []                             # only systemctl and journalctl</pre>
+<p>selsudo's own rule lets the members run commands as root. <code>sudo -u postgres psql</code> needs a rule of
+yours beside it, such as <code>%dbadmins ALL=(postgres) ALL</code>; it then runs in the role (see
+<a href="#other-rules">Other sudo rules of role members</a>).</p>
+<h3>connect: a service as a client</h3>
+<p>selsudo knows one name, <code>postgresql</code>: connect to the server through its Unix socket, and search
+directories of the type <code>postgresql_db_t</code>. It never gives the database's files, so <code>psql</code> may
+warn that it cannot save its history. What a member may do once connected is up to the database's own permissions.
+Other names are refused; for another service, use <code>policy</code>.</p>
+<h3>logs: the journal</h3>
+<p>selsudo knows one name, <code>journal</code>: <code>sudo journalctl</code> with any arguments, <code>-f</code>
+included. It only reads: <code>journalctl --vacuum-*</code> and the like are denied. Without this key a member cannot
+read the journal at all, not even as a member of the group <code>systemd-journal</code>, because the login domain may
+not.</p>
+<div class="warn"><b>The journal comes with the other logs</b>The journal files share the type
+<code>var_log_t</code> with other logs, so the role reads every file of that type, <code>/var/log/messages</code> and
+<code>/var/log/secure</code> included. systemd's message catalog has the type <code>init_var_lib_t</code>, which also
+covers the timer stamps and, on Rocky 9, the random seed.</div>
+<h3>types: files of an existing type</h3>
+<p>Use it for files outside the application directories, or to name a type rather than a path. Nothing is
+relabeled.</p>
+<ul>
+  <li><code>access</code> is <code>read</code>, <code>append</code> or <code>manage</code>, and always covers the whole
+      type: every directory, file and link with it, wherever it is and also when it is made later.
+      <code>semanage fcontext -l</code> shows where a type is used.</li>
+  <li><code>paths</code> is optional. It only lets the role search the directories above those paths (here
+      <code>/</code> and <code>/data</code>).</li>
+  <li>If the path is new on the server, label it there yourself (chapter 10 has the commands).
+      <code>generate</code> prints a note when the policy gives the path another type.</li>
+  <li>Generic types (<code>etc_t</code>, <code>var_t</code>, <code>default_t</code> …), system-wide types
+      (<code>root_t</code>, <code>proc_t</code>, <code>sysfs_t</code> …), selsudo's own types and types that do not
+      exist are refused, also with <code>--force</code>. Give a path with a generic type under <code>files</code>
+      instead, where it gets a type of its own.</li>
+  <li>Sensitive types, and <code>paths</code> below sensitive directories such as <code>/root</code>, are refused
+      unless forced.</li>
+</ul>
+<h3>policy: the platform's own interfaces</h3>
+<p>This is the way out for what the other keys do not cover. An interface is a named set of rules in the platform's
+policy (<code>selinux-policy-devel</code>). List the names, and selsudo calls each with the role's domain as its only
+argument:</p>
+<pre>name: shop                                   # module selsudo_shop
+roles:
+  shopadmin:
+    group: shop-admins
+    files:
+      - {path: "/etc/shop(/.*)?", access: manage}
+    policy:
+      - mysql_stream_connect                 # use MySQL or MariaDB through its socket
+    commands:
+      - /usr/bin/mysql</pre>
+<p>You don't need to know the names: <code>audit2allow -R</code> suggests them from what the role was denied (see
+<a href="#denied">When a role is denied something</a>). Only names are accepted, not rules of your own.
+<code>generate</code> checks that each interface exists in the target policy, and refuses these kinds unless
+forced:</p>
+<table>
+  <tr><th style="width:45%">Interface name</th><th>Why it is refused</th></tr>
+  <tr><td><code>*domtrans*</code>, <code>*unconfined*</code>, and <code>run</code> as a word of the name</td><td>Takes
+      the role out of its own domain</td></tr>
+  <tr><td><code>selinux_*</code>, <code>seutil_*</code></td><td>Reaches SELinux itself</td></tr>
+  <tr><td><code>files_*</code> with <code>manage</code>, <code>write</code>, <code>rw</code>, <code>create</code>,
+      <code>delete</code>, <code>rename</code>, <code>relabel</code>, <code>setattr</code> or
+      <code>append</code></td><td>Changes generic system files</td></tr>
+  <tr><td><code>all</code> or <code>raw</code> as a word of the name</td><td>Reaches everything of a kind:
+      <code>files_read_all_files</code> reads <code>/etc/shadow</code> and every private key</td></tr>
+  <tr><td><code>*shadow*</code>, <code>*cert*</code>, <code>*_key*</code>, <code>*keytab*</code>,
+      <code>*secret*</code>, <code>*nsswitch*</code></td><td>Reaches passwords or private keys</td></tr>
+</table>
+<div class="warn"><b>The name check is not a boundary</b>It catches obvious mistakes. Whatever else an interface
+allows, the role gets. <code>generate</code> warns about every role with <code>policy</code> at each build, so read
+those lines in the review. The three guards still hold: they are constraints, which no allow rule lifts.</div>
 <h2>What generate refuses</h2>
 <table>
   <tr><th style="width:30%">Refusal</th><th>Why</th></tr>
@@ -534,14 +655,20 @@ own.</p>
   <tr><td>System directories (<code>/etc</code>, <code>/var/lib</code> …)</td><td>A type of their own would relabel them
       for the whole system.</td></tr>
   <tr><td>Sensitive types (<code>shadow_t</code>, <code>cert_t</code>, <code>*_key_t</code>, <code>*_exec_t</code> …)</td>
-      <td>A kept type reaches every file of the type: <code>cert_t</code> would give every private TLS key.</td></tr>
+      <td>A kept type reaches every file of the type: <code>cert_t</code> would give every private TLS key. The same
+      types are refused under <code>types</code>.</td></tr>
+  <tr><td>Generic and system-wide types under <code>types</code></td><td>Unrelated files all over the system share
+      them. Refused also with <code>--force</code>.</td></tr>
+  <tr><td>Risky interfaces under <code>policy</code></td><td>See the table above.</td></tr>
   <tr><td>Form errors</td><td>Unknown keys, patterns, <code>..</code>, a group in two roles, a type name clash
-      (<code>/etc/my-app</code> and <code>/etc/my_app</code>).</td></tr>
+      (<code>/etc/my-app</code> and <code>/etc/my_app</code>), an unknown name under <code>connect</code> or
+      <code>logs</code>, a type or interface that the target policy does not have.</td></tr>
 </table>
 <h2 id="force">Overriding a refusal: generate --force</h2>
 <p>Apart from form errors, these refusals are there for safety. Sometimes, though, a job does need something on
-the list. <code>selsudo generate --force</code> turns every safety refusal into a <code>WARNING</code> and
-builds anyway.</p>
+the list. <code>selsudo generate --force</code> turns the safety refusals into <code>WARNING</code> lines and
+builds anyway. Generic and system-wide types under <code>types</code> are the exception: they stay
+refused.</p>
 <pre>$ selsudo generate --force roles/admin.yaml
 WARNING roles/sysadmin/files/0: /etc/shadow starts with /etc/shadow; access there leads to root outside the role; accepted with --force
 WARNING roles/sysadmin/files/0: /etc/shadow keeps its type shadow_t, accepted with --force. The role gets read on every file with shadow_t on the system, not only on /etc/shadow.</pre>
@@ -583,6 +710,62 @@ don't make <code>--force</code> the default in a publishing script.</p>
       <code>ls -Z</code> on a server first. Types the role's shell needs (<code>bin_t</code>, <code>etc_t</code>, ...)
       are refused.</li>
 </ul>
+<h2 id="other-rules">Other sudo rules of role members</h2>
+<p>Members of a role group often have sudo rules that selsudo did not write: your own files in
+<code>/etc/sudoers.d</code>, rules in LDAP, rules of other groups they are in. The group's <code>Defaults</code> line
+makes every one of them run in the member's role. Before 0.9.0 such rules ran in the login domain, which sudo may
+not enter, so members lost them without a message that explained it.</p>
+<table>
+  <tr><th style="width:36%">Rule (example)</th><th style="width:36%">Allow-list role</th><th>Full-root role</th></tr>
+  <tr><td><code>%dbadmins ALL=(postgres) ALL</code></td><td>Runs as <code>postgres</code> in the role domain. What the
+      role does not allow is denied, and logged</td><td>Runs as <code>postgres</code> in the full-root domain</td></tr>
+  <tr><td><code>%dbadmins ALL=(root) /usr/bin/systemctl * postgresql</code></td><td>Runs as root in the role domain,
+      which narrows a rule broader than the role (<code>systemctl edit</code> is denied)</td><td>Runs; no more than
+      selsudo's own <code>ALL</code> rule already gives</td></tr>
+  <tr><td>A rule of another group the member is in</td><td>Runs in the member's role domain, so it may do less than
+      before the mapping. Widen the role, or accept what it denies</td><td>Runs in the full-root domain</td></tr>
+  <tr><td>A rule with <code>NOPASSWD</code></td><td>Runs without a password, in the role domain</td><td>A way into the
+      full-root domain without a password. Decide whether you want that</td></tr>
+  <tr><td>A rule with <code>ROLE=</code> of its own</td><td>Its own <code>ROLE=</code> wins</td><td>Its own
+      <code>ROLE=</code> wins</td></tr>
+</table>
+<ul>
+  <li>The rules you keep are ways into the role. They cannot take a member out of it: <code>sudo -r</code> and
+      <code>-t</code> only reach the roles the SELinux user holds.</li>
+  <li>sudo uses the last <code>Defaults</code> line that matches. If another line sets a different role for the group
+      and comes last, the members' commands fail; <code>check</code> warns about such a line.</li>
+</ul>
+<h2 id="denied">When a role is denied something</h2>
+<p>A member gets <code>Permission denied</code>, or a program in the role misbehaves. The audit log says what was
+denied, and <code>audit2allow -R</code> says what would allow it. The commands use the role <code>dbadmin</code> from
+the role file <code>db</code>.</p>
+<h3>1. Collect the denials on the server</h3>
+<pre># ausearch --input-logs -m AVC,USER_AVC -ts today | grep dbadmin_t &gt; avc.txt</pre>
+<p>Leave out <code>-i</code> here: <code>audit2allow</code> needs the records as they are. If nothing is found, the
+base policy may be hiding the denial (<code>dontaudit</code>). Run <code>semodule -DB</code>, let the member try
+again, and turn it off with <code>semodule -B</code>.</p>
+<h3>2. Ask for the interfaces in a build container</h3>
+<p>Copy <code>avc.txt</code> and the generated <code>out/</code> into a build container for the server's platform. The
+modules must be installed there, without being loaded, so that the policy knows the role's domain; otherwise
+<code>audit2allow</code> stops with <i>could not convert … to sid</i>.</p>
+<pre>P=out/el9/policy                       # out/el10/policy for Rocky 10
+semodule -n -i $P/selsudo_login.pp $P/selsudo_*_guard.cil $P/selsudo_db.pp
+sepolgen-ifgen
+audit2allow -R -p /etc/selinux/targeted/policy/policy.* -i avc.txt</pre>
+<p>It prints lines such as <code>postgresql_stream_connect(dbadmin_t)</code>. A warning from <code>semodule</code>
+about a cross-device link is normal in a container.</p>
+<h3>3. Choose the key that fits</h3>
+<table>
+  <tr><th style="width:60%">The denial is about</th><th>Key</th></tr>
+  <tr><td>The application's own files</td><td><code>files</code></td></tr>
+  <tr><td>Files that keep a type of their own, such as a database</td><td><code>types</code></td></tr>
+  <tr><td>A service as a client, or the journal</td><td><code>connect</code> or <code>logs</code>, if selsudo knows the
+      name</td></tr>
+  <tr><td>Anything else</td><td>The interface's name under <code>policy</code></td></tr>
+</table>
+<p>Skip what the role should not have. Some denials are on purpose: <code>/etc/nsswitch.conf</code> (the role guard,
+which is why <code>ls -l</code> shows numbers instead of names), and whatever <code>generate</code> refuses. Then
+generate, review and deploy as usual.</p>
 
 <!-- ===================================================================================== -->
 <h1 id="generate">8. Generating the policy</h1>
@@ -609,18 +792,32 @@ the shared login files, which are identical for all role files, every file is na
 ├── policy/*.te *.fc *.if              # the sources, for review
 ├── contexts/users/appadmin_u          # login contexts, one per role
 ├── semanage/selsudo_myapp.logins      # group mappings, for installs without Puppet
-├── sudoers/selsudo_myapp              # one rule per role, for installs without Puppet
+├── sudoers/selsudo_myapp              # Defaults line and rule per role, for installs without Puppet
 └── check/selsudo_myapp.json           # read by Puppet and by check</pre>
 <h2>Output lines</h2>
 <table>
   <tr><th style="width:14%">Prefix</th><th>Meaning</th></tr>
   <tr><td><code>NOTE</code></td><td>A decision a reviewer should see: a relabeled path, a kept type, rules below a tree
-      that keep their own types.</td></tr>
-  <tr><td><code>WARNING</code></td><td>A safety refusal accepted with <code>--force</code>, or an allow-list role
-      without <code>commands</code> (its sudoers rule says <code>ALL</code>).</td></tr>
+      that keep their own types; and what <code>connect</code>, <code>logs</code> and <code>types</code> reach.</td></tr>
+  <tr><td><code>WARNING</code></td><td>A safety refusal accepted with <code>--force</code>, an allow-list role
+      without <code>commands</code> (its sudoers rule says <code>ALL</code>), or a role with <code>policy</code>, whose
+      interfaces selsudo does not judge.</td></tr>
   <tr><td><code>ERROR</code></td><td>The role file is refused. Nothing usable is written, and what was published before
       stays as it was.</td></tr>
 </table>
+<p>The role files <code>db</code> and <code>shop</code> from chapter 7 give these lines with 0.11.0, on both
+platforms:</p>
+<pre>$ selsudo generate db.yaml
+NOTE  postgresql_db_t: the role gets manage on every file with this type, wherever it is and also when it is created later (semanage fcontext -l shows where it is given today)
+NOTE  /data/pgsql: has the type default_t in this policy, not postgresql_db_t; label it on the server (semanage fcontext -a -t postgresql_db_t '/data/pgsql(/.*)?' and restorecon)
+NOTE  postgresql.service: keeps its unit type postgresql_unit_file_t. The role can control every unit with postgresql_unit_file_t.
+NOTE  roles/dbadmin: connects to postgresql as a client. What the role does once connected is up to postgresql's own permissions, not SELinux.
+NOTE  roles/dbadmin: reads the journal with sudo journalctl, and with it every var_log_t file (/var/log/messages and /var/log/secure too), and the init_var_lib_t files for the message catalog (on Rocky 9 the random seed too), read only.
+wrote out/el9</pre>
+<pre>$ selsudo generate shop.yaml
+WARNING roles/shopadmin: policy calls mysql_stream_connect. selsudo does not check what these platform interfaces allow: the guards still hold, but anything else they give, the role gets
+NOTE  /etc/shop: relabeled from etc_t to selsudo_etc_shop_t. Services that reach these files through etc_t today may be affected.
+wrote out/el9</pre>
 <h2>Reviewing the output</h2>
 <ul>
   <li>The notes and warnings.</li>
@@ -700,7 +897,8 @@ that already have the role, so run <code>systemctl daemon-reload</code> there on
   <tr><td><code>ensure</code></td><td><code>present</code></td><td><code>absent</code> removes the role file's sudoers rules,
       mappings, contexts files, module and labels, in that order.</td></tr>
   <tr><td><code>manage_sudoers</code></td><td><code>true</code></td><td><code>false</code> if your own sudo module writes the
-      rules.</td></tr>
+      rules. It must then write each group's <code>Defaults</code> line too; both are in
+      <code>sudoers/selsudo_&lt;name&gt;</code> in the output.</td></tr>
 </table>
 <h2>Purging</h2>
 <ul>
@@ -709,13 +907,16 @@ that already have the role, so run <code>systemctl daemon-reload</code> there on
       rule of a removed role or renamed group goes before its mapping.</li>
   <li>A sudo module that purges <code>/etc/sudoers.d</code> (for example <code>saz-sudo</code> by default) removes
       <code>/etc/sudoers.d/selsudo</code>. That fails closed (members lose sudo). Use
-      <code>manage_sudoers =&gt; false</code> and write the rules through that module, ordered after each mapping when
+      <code>manage_sudoers =&gt; false</code> and write the rules and <code>Defaults</code> lines through that module,
+      ordered after each mapping when
       present and before <code>Class['selinux::config']</code> when absent.</li>
   <li>Never purge <code>selmodule</code>: it would remove every undeclared policy module, the base policy's
       included.</li>
 </ul>
 <h2>The first rollout</h2>
 <ol>
+  <li>List the sudo rules the members already have (<code>sudo -l -U &lt;account&gt;</code> as root). They will run in
+      the role from now on (chapter 7, "Other sudo rules of role members").</li>
   <li>Deploy to one test server and run <code>check</code>.</li>
   <li>Members log out and in once: sessions opened before the mapping stay unconfined until they end.</li>
   <li>As a member: <code>id -Z</code>, <code>sudo id -Z</code>, something the role needs, something it must not do.</li>
@@ -739,6 +940,11 @@ output directory:</p>
 not exist yet. <code>semanage import</code> adds and fails on existing mappings: use <code>semanage login -m</code>
 for changes. Remove in the reverse order: the sudoers file first, then <code>semanage login -d</code>, then
 <code>semodule -r</code>.</p>
+<h2>Labeling a new place for a type</h2>
+<p>This applies with and without Puppet. A path under <code>types</code> is not relabeled by selsudo. If the files are
+in a place the platform's policy does not know, give the place its type once on each server:</p>
+<pre># semanage fcontext -a -t postgresql_db_t '/data/pgsql(/.*)?'
+# restorecon -R /data/pgsql</pre>
 
 <!-- ===================================================================================== -->
 <h1 id="server">11. What is on a server, and how to check it</h1>
@@ -787,18 +993,21 @@ sessions in.</p>
 # Managed by Puppet (selsudo::login). The rules of each role file: /etc/selsudo/sudoers.d
 #includedir /etc/selsudo/sudoers.d
 # ls -l /etc/selsudo/sudoers.d
--r--r-----. 1 root root 141 selsudo_myapp_appadmin_myapp_admins
--r--r-----. 1 root root 247 selsudo_myapp_applog_myapp_logreaders
--r--r-----. 1 root root 122 selsudo_myapp_ops_ops_admins
+-r--r-----. 1 root root 197 selsudo_myapp_appadmin_myapp_admins
+-r--r-----. 1 root root 303 selsudo_myapp_applog_myapp_logreaders
+-r--r-----. 1 root root 166 selsudo_myapp_ops_ops_admins
 # cat /etc/selsudo/sudoers.d/selsudo_myapp_appadmin_myapp_admins
 # Managed by Puppet (selsudo::roles[myapp]): role appadmin, group myapp-admins.
+Defaults:%myapp-admins role=appadmin_r, type=appadmin_t
 %myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL
 # cat /etc/selsudo/sudoers.d/selsudo_myapp_applog_myapp_logreaders
 # Managed by Puppet (selsudo::roles[myapp]): role applog, group myapp-logreaders.
+Defaults:%myapp-logreaders role=applog_r, type=applog_t
 Cmnd_Alias SELSUDO_MYAPP_APPLOG = /usr/bin/less, /usr/bin/tail -n 200 /var/log/myapp/*
 %myapp-logreaders ALL=(root) ROLE=applog_r TYPE=applog_t SELSUDO_MYAPP_APPLOG</pre>
-<p>The file sizes are those of the 0.8.0 file contents for the role file of chapter 7: <code>applog</code> has a
-<code>commands</code> list, so its file has a <code>Cmnd_Alias</code> line. The file names have no dot, because sudo
+<p>The file contents and sizes are those of version 0.11.0 for the role file of chapter 7. Every file has the group's
+<code>Defaults</code> line, which runs the members' other sudo rules in the role. <code>applog</code> has a
+<code>commands</code> list, so its file also has a <code>Cmnd_Alias</code> line. The file names have no dot, because sudo
 skips files with a dot in an included directory. The rules are
 written as they are: members give their own password, unless you add a <code>Defaults</code> line of your own.</p>
 <h2>Labels</h2>
@@ -815,7 +1024,8 @@ unconfined_u:object_r:selsudo_etc_myapp_secret_t:s0 /etc/myapp-secret
 When they differ, <code>restorecon -R &lt;path&gt;</code> fixes the disk.</p>
 <h2>The check file</h2>
 <p><code>/etc/selsudo/selsudo_myapp.json</code> holds the selsudo version, target, module, source file, the roles
-(name, SELinux role, domain, user, group, <code>full_root</code>), the labels it expects, the paths to relabel and
+(name, SELinux role, domain, user, group, <code>full_root</code>, <code>commands</code>, <code>connect</code>,
+<code>logs</code>, <code>types</code>, <code>policy</code> and the sudoers lines), the labels it expects, the paths to relabel and
 the forced exceptions. It is a copy of what <code>generate</code> wrote.</p>
 
 <!-- ===================================================================================== -->
@@ -833,11 +1043,15 @@ OK    SELinux user applog_u holds applog_r selsudo_login_r
 OK    group myapp-logreaders is mapped to applog_u
 OK    SELinux user ops_u holds ops_r selsudo_login_r
 OK    group ops-admins is mapped to ops_u
+OK    %myapp-admins: every sudo rule of its members runs in appadmin_t
+OK    %myapp-logreaders: every sudo rule of its members runs in applog_t
+OK    %ops-admins: every sudo rule of its members runs in ops_t
 OK    /etc/myapp: labeled selsudo_etc_myapp_t
 OK    /etc/shadow: labeled shadow_t
 OK    /usr/lib/systemd/system/myapp.service: does not exist yet</pre>
-<p>The role guard and the deny guard get no <code>OK</code> line of their own: <code>check</code> only reports them
-when they are missing.</p>
+<p>The three lines about sudo rules are new in 0.9.0 and shown as the code of 0.11.0 writes them. The role guard and
+the deny guard get no <code>OK</code> line of their own: <code>check</code> only reports them when they are missing.
+Nor does it report a role that uses <code>policy</code>; only <code>generate</code> warns about that.</p>
 <table>
   <tr><th style="width:42%">Finding</th><th style="width:10%">Level</th><th>What to do</th></tr>
   <tr><td>No check file given or in <code>/etc/selsudo/</code>, or one that is not usable</td><td>ERROR</td><td>Nothing
@@ -862,6 +1076,11 @@ when they are missing.</p>
       root; remove the role</td></tr>
   <tr><td><code>ROLE=</code> in sudoers for something that is not a mapped role group</td><td>ERROR</td><td>Unrestricted root
       through <code>sudo -r unconfined_r</code>; remove the rule. Every file sudo reads is checked</td></tr>
+  <tr><td>A role group without its <code>Defaults</code> line</td><td>ERROR</td><td>The members' sudo rules without
+      <code>ROLE=</code> are denied. Generate the role file again with 0.9.0 or later and deploy, or add the line
+      yourself with <code>manage_sudoers =&gt; false</code></td></tr>
+  <tr><td>Another <code>Defaults</code> line for the group, with a different role or type</td><td>WARN</td><td>If it
+      comes last, sudo uses it and the members' commands fail; remove it</td></tr>
   <tr><td>A file context rule that differs from the build</td><td>ERROR</td><td>Another module or local rule decides the
       path</td></tr>
   <tr><td>A label on disk that differs</td><td>WARN</td><td><code>restorecon -R &lt;path&gt;</code></td></tr>
@@ -908,6 +1127,12 @@ module, contexts files and labels behind.</p>
 <p>Generate every role file again with the new version, for every platform, and commit the output. A guard that is new in
 that version is installed on the first run, because its module name is new. For a new platform, build its image
 and add its output directory; the profile picks it from the <code>os.release.major</code> fact.</p>
+<p>Copy the new <code>check.py</code> to the servers as well; the Puppet module does not install it.</p>
+<div class="warn"><b>Upgrading from before 0.9.0</b>The members' other sudo rules start to work again, in the role: your
+own rules, rules from LDAP and rules of other groups. Review them before you deploy, <code>NOPASSWD</code> rules of
+full-root groups first (chapter 7, "Other sudo rules of role members"). Use the module and the output of the same
+version: the <code>Defaults</code> line comes from the check file, so a role file that has not been generated again
+does not get one.</div>
 
 <!-- ===================================================================================== -->
 <h1 id="removal">14. Removing selsudo</h1>
@@ -932,6 +1157,16 @@ present with an absent login class.</div>
       label</td><td>Read the AVC; <code>ls -Z</code>; extend the role file or <code>restorecon -R</code></td></tr>
   <tr><td><code>Failed to …: Access denied</code> from systemctl</td><td>The role lacks the unit, or systemd has not
       reloaded after the unit file was relabeled</td><td><code>systemctl daemon-reload</code>; check the role file</td></tr>
+  <tr><td><code>Permission denied</code> from systemctl, although the action succeeded</td><td>systemctl starts its
+      password agent, which the role may not run</td><td>Expected; <code>sudo systemctl --no-ask-password …</code>
+      shows no error</td></tr>
+  <tr><td>A sudo rule of your own, such as <code>sudo -u postgres</code>, stopped working for members</td><td>The
+      group's <code>Defaults</code> line is missing, or the role does not allow what the command does</td>
+      <td><code>check</code>; then the AVC and "When a role is denied something" in chapter 7</td></tr>
+  <tr><td>Something is denied, but there is no AVC</td><td>A <code>dontaudit</code> rule of the base policy</td>
+      <td><code>semodule -DB</code>, try again, then <code>semodule -B</code></td></tr>
+  <tr><td><code>sudo journalctl</code> is refused or shows nothing</td><td>The role has no <code>logs:
+      [journal]</code></td><td>Add it if the role should read every log (chapter 7)</td></tr>
   <tr><td><i>sesh: unable to execute /bin/systemctl</i></td><td>The role has no <code>services</code></td><td>Expected</td></tr>
   <tr><td><i>… is not a valid context</i></td><td>Member of two role groups, or a role the SELinux user does not
       hold</td><td>One role group per person</td></tr>
@@ -944,7 +1179,7 @@ present with an absent login class.</div>
   <tr><td><code>sudo ls -l</code> shows numbers for LDAP owners</td><td>Allow-list roles may not read
       <code>/etc/nsswitch.conf</code></td><td>Expected; run <code>ls -l</code> without sudo</td></tr>
   <tr><td><code>sudo systemctl status</code> shows no log lines</td><td>The role may not read the journal</td><td>Expected;
-      grant the application's own log files</td></tr>
+      grant the application's own log files, or <code>logs: [journal]</code> for <code>sudo journalctl</code></td></tr>
   <tr><td>A full-root role cannot add accounts</td><td><code>/etc/shadow</code> is in its deny list</td><td>Expected</td></tr>
   <tr><td>A service loses access after deployment</td><td>A relabeled path it reached through a generic type</td><td>Read the
       relabel notes; move the path or leave it out of the role</td></tr>
@@ -962,11 +1197,24 @@ completely. Even so, none of the known limits gives a member more than plain sud
   <li>A selsudo SELinux user holds only the login role and its own role: <code>sudo -r</code> to any other role is refused.</li>
   <li>sudo never runs anything in the login domain, so <code>sudo -u &lt;anyone&gt;</code> from there is impossible.</li>
   <li>Allow-list roles use no user templates and cannot read certificate types or private TLS keys, nor any
-      <code>etc_t</code> file, nor other users' terminals.</li>
+      <code>etc_t</code> file, nor other users' terminals. Exceptions come only from <code>--force</code>, or from an
+      interface under <code>policy</code> that gives more than its name says. Reading
+      <code>etc_t</code> files is denied whatever an interface allows: the role guard sees to that.</li>
+  <li>Every sudo rule of a member runs in the role, also rules selsudo did not write, unless the rule names a role of
+      its own.</li>
   <li>Full-root roles cannot reach their deny paths, relabel them, switch SELinux off or load a policy.</li>
   <li>The Puppet module never leaves a <code>ROLE=</code> rule without its mapping, in either direction.</li>
 </ul>
 <h2>Known limits</h2>
+<p>Three of them come with the keys in chapter 7:</p>
+<ul>
+  <li><code>connect: [postgresql]</code> together with <code>sudo -u postgres</code> makes the member the database's
+      superuser, who can run commands in the database server's domain (<code>COPY … TO PROGRAM</code>). Give members a
+      database account of their own instead.</li>
+  <li><code>logs: [journal]</code> reads every service's log, and <code>/var/log/secure</code> shows who logged in and
+      ran sudo.</li>
+  <li><code>policy</code> gives whatever the named interfaces allow. Read them in the review.</li>
+</ul>
 <p>The full list of gaps, with what each one leads to and what to do about it, is section 6 of the repository's
 <code>README.md</code>, "What selsudo does not protect against". One more, not listed there: a wrongly labeled file
 inside a role directory is denied to the role, and neither Puppet nor <code>check</code> notices it
@@ -1092,7 +1340,8 @@ when addressed by IP address, <code>localhost</code> or <code>puppet.selsudo.tes
   <tr><th style="width:55%">File on a server</th><th>Content</th></tr>
   <tr><td><code>/etc/selinux/targeted/contexts/users/&lt;role&gt;_u</code></td><td>Login contexts</td></tr>
   <tr><td><code>/etc/sudoers.d/selsudo</code></td><td><code>#includedir /etc/selsudo/sudoers.d</code></td></tr>
-  <tr><td><code>/etc/selsudo/sudoers.d/selsudo_&lt;name&gt;_&lt;role&gt;_&lt;group&gt;</code></td><td>One sudoers rule</td></tr>
+  <tr><td><code>/etc/selsudo/sudoers.d/selsudo_&lt;name&gt;_&lt;role&gt;_&lt;group&gt;</code></td><td>The group's <code>Defaults</code> line and
+      sudoers rule</td></tr>
   <tr><td><code>/etc/selsudo/selsudo_&lt;name&gt;.json</code></td><td>Check file</td></tr>
   <tr><td><code>/usr/share/selinux/selsudo/*.cil</code></td><td>Guard sources</td></tr>
   <tr><td><code>/opt/puppetlabs/puppet/cache/puppet-selinux/modules/*.pp</code></td><td>puppet-selinux's copies of the
@@ -1135,10 +1384,13 @@ non-zero. Replace <code>el9</code> with <code>el10</code> for the other platform
   <tr><td>☐</td><td>SELinux enforcing; one account per person</td></tr>
   <tr><td>☐</td><td>One group per role; members in at most one role group</td></tr>
   <tr><td>☐</td><td>Role file written, reviewed and committed</td></tr>
+  <tr><td>☐</td><td>The members' existing sudo rules reviewed; they will run in the role</td></tr>
+  <tr><td>☐</td><td>Interfaces under <code>policy</code> read and accepted</td></tr>
   <tr><td>☐</td><td>Build images per platform; output generated; notes and warnings read</td></tr>
   <tr><td>☐</td><td><code>puppet-selinux</code>, <code>stdlib</code> and <code>selsudo</code> in the control repository</td></tr>
   <tr><td>☐</td><td>Role files with services: the <code>daemon-reload</code> exec declared with them</td></tr>
-  <tr><td>☐</td><td>Sudo module purging <code>/etc/sudoers.d</code>? <code>manage_sudoers =&gt; false</code></td></tr>
+  <tr><td>☐</td><td>Sudo module purging <code>/etc/sudoers.d</code>? <code>manage_sudoers =&gt; false</code>, and write the
+      <code>Defaults</code> lines too</td></tr>
   <tr><td>☐</td><td>Test server: <code>check</code> clean, role tried by a member</td></tr>
   <tr><td>☐</td><td>Members told to log out and in once</td></tr>
   <tr><td>☐</td><td><code>check</code> in monitoring; audit log watched the first days</td></tr>
