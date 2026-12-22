@@ -1,11 +1,12 @@
 # Implementation guide: central logging, SELinux and selsudo
 
-Draft, 2026-12-17. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
+Draft, 2026-12-22. Part 1 (central logging) and part 2 (SELinux) steps 1–4 are tested, on Rocky 9
 (`web01`, `admin01`) and Rocky 10 (`db01`). Part 2 step 5 (enforcing mode) is tested on all three, and step 6
 (containers) on `admin01`. Part 2 step 4 uses a command that is not in a release yet. Part 3 (selsudo) is being
 written: steps 1–6 are tested on `admin01`, steps 7–9 on `web01` (the webadmins role replaces their sudo rule,
-selsudo 0.8.2), step 10 on `db01` (the dbadmins role replaces the root part of theirs, selsudo 0.9.0), and
-step 11 on both (the operators role with the journal, selsudo 0.10.0). The rule of auditors is not done yet.
+selsudo 0.8.2), step 10 on `db01` (the dbadmins role replaces the root part of theirs, selsudo 0.9.0),
+step 11 on both (the operators role with the journal, selsudo 0.10.0), and step 12 on both (the auditors role with
+the logs, selsudo 0.11.0).
 
 ## About this guide
 
@@ -2535,6 +2536,165 @@ Keep `operators` in `profile::sssd::allow_groups`: the members still log in. Pus
 
 **Result in the lab (2026-12-17).** As expected, on both servers. The first run removed
 `/etc/sudoers.d/40_operators`, and the second changed nothing.
+
+### Step 12: A role for auditors, with the logs
+
+*Tested in the lab on 2026-12-22 (selsudo 0.11.0), on `web01` (Rocky 9) and `db01` (Rocky 10).*
+
+**Why.** The auditors' sudo rule today is:
+
+```text
+%auditors ALL=(root) /usr/bin/less /var/log/*, /usr/bin/journalctl
+```
+
+It is meant to be read-only, but it gives full root: `!sh` in `less` starts a root shell, and
+`/var/log/../../etc/shadow` matches the pattern. A shell can also change the logs that the auditors are there to
+read.
+
+An auditor who only needs the audit trail can read it on the log server (part 1) and needs no sudo at all. This
+step is for auditors who also read the logs on the servers themselves.
+
+| Logs | With selsudo |
+|---|---|
+| The journal, and `messages`, `secure` and `maillog` | `logs: [journal]`. It also gives every other log file of type `var_log_t` |
+| Logs with a type of their own (`cron`, nginx, dnf, SSSD) | `types:`, one line per type, with `access: read`. `ls -Z /var/log` shows the types |
+| `/var/log/audit` | `policy: [logging_read_audit_log]` (selsudo 0.11.0). `types:` refuses the audit log's type; the platform's own interface for reading it is the way in |
+
+`less` and `ls` are listed under `commands`. `ls` is there because a member of a mapped group cannot list
+`/var/log` as themselves.
+
+**Do this.**
+
+1. On `admin01`, fetch selsudo 0.11.0 (`cd ~/selsudo && git fetch --tags && git checkout v0.11.0`). `policy:` is
+   new in 0.11.0.
+
+2. In the role repository, on a branch, write the role file:
+
+   ```bash
+   cd ~/prodlab-selsudo
+   git switch main
+   git pull
+   git switch -c auditors
+   cat > roles/audit.yaml <<'EOF'
+   # Reads the logs on web01 and db01, changes nothing. Replaces the sudo rule for %auditors
+   # (less /var/log/*, journalctl).
+   name: audit
+   roles:
+     auditor:
+       group: auditors
+       description: Reads the logs, changes nothing
+       logs: [journal]                 # journalctl, and /var/log/messages, secure and maillog
+       types:                          # logs with a type of their own
+         - {type: cron_log_t, access: read}
+         - {type: httpd_log_t, access: read}
+         - {type: rpm_log_t, access: read}
+         - {type: sssd_var_log_t, access: read}
+       policy:
+         - logging_read_audit_log      # /var/log/audit
+       commands:
+         - /usr/bin/less
+         - /usr/bin/ls
+   EOF
+   ```
+
+3. Generate all role files for both releases, as in step 10, item 2, now with four files (`web.yaml`, `db.yaml`,
+   `ops.yaml`, `audit.yaml`), and copy `out` to the role repository. selsudo prints one warning, which is
+   expected: it does not check what an interface under `policy:` allows, so the reviewer has to.
+
+4. Review the pull request:
+
+   | Question | Where to look | Expected |
+   |---|---|---|
+   | What the role gives | `roles/audit.yaml` | Only `read`, and one `policy` line |
+   | The sudo commands | `out/el10/sudoers/selsudo_audit` | `Defaults:%auditors role=auditor_r, type=auditor_t` first, then `journalctl`, `less` and `ls` |
+   | The logs | `out/el10/policy/selsudo_audit.te`, near the end | `list_dirs_pattern` and `read_*_pattern` for the four types, the journal lines, and `logging_read_audit_log(auditor_t)`. No `manage_*_pattern` |
+   | Relabeled and forced | `"relabel"` and `"forced"` in `out/el10/check/selsudo_audit.json` | `[]` |
+   | The other roles | the `.te` files of `web`, `db` and `ops` in the diff | Only the version lines. In the lab also `fs_getattr_xattr_fs(operator_t)`, because step 11 ran the commit before 0.10.0 |
+
+5. Copy the output to the control repository (step 7, *Later role changes*). Then, on a branch, give both
+   servers the role, in `hiera/nodes/web01.example.com.yaml` and `hiera/nodes/db01.example.com.yaml`:
+
+   ```yaml
+   profile::selsudo::roles:
+     web: present        # on web01; db: present on db01
+     ops: present
+     audit: present
+   ```
+
+6. Run Puppet with `--noop` on both servers. New: the module `selsudo_audit`, `auditor_u`'s contexts file, the
+   check file, `Selinux_login[%auditors]` and the sudoers file. The files of the other roles are listed too, since
+   the selsudo version changed.
+
+7. Take a snapshot of `web01` and `db01` (step 10, item 6), merge, and run Puppet on both servers twice (the
+   second run changes nothing). Leave the old rule for now.
+
+8. Log in as `frank` with a new login, on each server:
+
+   ```bash
+   ssh frank@web01
+   id -Z                                        # auditor_u:selsudo_login_r:selsudo_login_t
+   sudo journalctl -n 20
+   sudo less /var/log/messages                  # type !id -Z in less: auditor_t. q quits
+   sudo less /var/log/audit/audit.log
+   sudo less /var/log/nginx/access.log          # web01
+   sudo less /var/log/../../etc/shadow          # should be refused
+   sudo journalctl --rotate                     # should be refused
+   ```
+
+   Do not try `journalctl --vacuum-time=1s` against the real journal: if something is wrong with the role, the
+   journal is gone. `--rotate` deletes nothing.
+
+**Result in the lab (2026-12-22).** The same on both servers, with a new login as `frank`:
+
+| Command | Result |
+|---|---|
+| `id -Z` | `auditor_u:selsudo_login_r:selsudo_login_t` |
+| `sudo journalctl`; `sudo less` on `messages`, `secure`, `cron`, `dnf.log`, `audit/audit.log` and, on `web01`, nginx's logs | Works |
+| `sudo ls /var/log/audit`, `/var/log/sssd` | Works |
+| `sudo less /etc/shadow`, also as `/var/log/../../etc/shadow` | `Permission denied` |
+| `sudo journalctl --rotate` | `Permission denied` |
+| `--vacuum-time=1s` on a copy of a journal file in a directory of its own | Refused, and the copy is still there. root could delete a second copy |
+| `sudo cat`, `sudo -i` | Refused by sudo |
+| `sudo -r unconfined_r -t unconfined_t less …` | Not a valid context for `auditor_u` |
+| From `less`: `!id -Z` | `auditor_u:auditor_r:auditor_t` |
+| From `less`: remove or append to a log, create a file in `/etc` or `/tmp`, `systemctl`, `setenforce` | `Permission denied` |
+
+**What the role does not cover.** In the lab these were left out on purpose: the logs of firewalld and
+cloud-init, `boot.log`, `btmp`, `wtmp` and `lastlog`, and PostgreSQL's own log under `/data/pgsql/log`, which
+partly shares its type with the database files. If you need more of them, try a `types:` line with the type that
+`ls -Z` shows (not tested in the lab). Do not do that for PostgreSQL's log: `postgresql_db_t` would give the
+auditors the database files as well.
+
+**Known limitation.** All selsudo roles may read files of type `usr_t`, also those that only root can read by
+file permissions. Puppet's cached catalog
+(`/opt/puppetlabs/puppet/cache/client_data/catalog/`) is such a file, and it holds the passwords that Puppet
+handles, in clear text. In the lab `frank` could read it with `sudo less`. The old rule gave that and everything
+else on the server, so the role is still a clear improvement, and the lab leaves it as it is. If it matters in
+your environment, keep the passwords out of the catalog, for example with `Deferred` functions that fetch them
+on the server.
+
+#### Remove the old rule
+
+**Do this.** As in step 9: in `hiera/common.yaml` of the control repository, remove the `auditors` entry under
+`sudo::configs`, all four lines:
+
+```yaml
+  auditors:
+    priority: 40
+    content:
+      - '%auditors ALL=(root) /usr/bin/less /var/log/*, /usr/bin/journalctl'
+```
+
+Keep `auditors` in `profile::sssd::allow_groups`: the members still log in. Push to a branch and run it with
+`--noop` on all servers: the rule is in `common.yaml`, so it also goes away on `admin01`, where auditors cannot
+log in. Only `File[/etc/sudoers.d/40_auditors]` should be removed. Merge, and run Puppet twice.
+
+**Check.** As an administrator: `sudo -l -U frank` lists only the role's rule, with `ROLE=auditor_r`. Log in again
+as `frank` and read a log.
+
+**Result in the lab (2026-12-22).** As expected on `web01` and `db01`: the first run removed
+`/etc/sudoers.d/40_auditors`, the second changed nothing, and `frank` read the same logs as before through the
+role alone.
 
 ### Updating selsudo
 
