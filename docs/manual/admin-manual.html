@@ -523,7 +523,7 @@ relabeled path. Applications confined by their own SELinux policy usually have s
 not relabeled.</div>
 <h2>Access levels and services</h2>
 <table>
-  <tr><th style="width:14%">Access</th><th style="width:43%">On a tree <code>path(/.*)?</code></th><th>On a single file</th></tr>
+  <tr><th style="width:14%">Access</th><th style="width:43%">On a tree, path(/.*)?</th><th>On a single file</th></tr>
   <tr><td><code>read</code></td><td>List directories, read files and symbolic links</td><td>Read</td></tr>
   <tr><td><code>append</code></td><td>As read, and append to files</td><td>Read and append</td></tr>
   <tr><td><code>manage</code></td><td>Create, change, rename and delete files, directories and links</td><td>Read, rewrite
@@ -576,7 +576,8 @@ roles:
     commands: []                             # only systemctl and journalctl</pre>
 <p>selsudo's own rule lets the members run commands as root. <code>sudo -u postgres psql</code> needs a rule of
 yours beside it, such as <code>%dbadmins ALL=(postgres) ALL</code>; it then runs in the role (see
-<a href="#other-rules">Other sudo rules of role members</a>).</p>
+<a href="#other-rules">Other sudo rules of role members</a>). Such a rule makes the members superusers of the
+database. If they need less, give them database accounts of their own (chapter 16).</p>
 <h3>connect: a service as a client</h3>
 <p>selsudo knows one name, <code>postgresql</code>: connect to the server through its Unix socket, and search
 directories of the type <code>postgresql_db_t</code>. It never gives the database's files, so <code>psql</code> may
