@@ -1,0 +1,20 @@
+# Database administrators: run PostgreSQL, use psql, edit the database's files.
+#
+# Replaces a sudo rule such as
+#   %dbadmins ALL=(root) /usr/bin/systemctl * postgresql
+# A rule that lets the group run commands as the database account, %dbadmins ALL=(postgres) ALL, can stay
+# beside the role. Its commands then run in the role too, which is why connect and types are here.
+#
+# Adapt: the group, the unit and the data directory. Leave out paths if the data is in /var/lib/pgsql.
+# A data directory in another place needs the label postgresql_db_t on the server (ls -Zd shows it).
+name: db
+roles:
+  dbadmin:
+    group: dbadmins
+    description: Starts, stops and reloads PostgreSQL, uses psql and edits the database's files
+    services:
+      - {unit: postgresql.service, allow: [start, stop, reload, status]}
+    connect: [postgresql]
+    types:
+      - {type: postgresql_db_t, access: manage, paths: [/data/pgsql]}
+    commands: []                      # only the systemctl commands of the service

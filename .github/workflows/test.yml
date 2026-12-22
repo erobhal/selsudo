@@ -22,6 +22,7 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install .
           .venv/bin/selsudo lint examples/myapp.yaml
+          .venv/bin/selsudo lint examples/web.yaml examples/db.yaml examples/ops.yaml examples/audit.yaml
       - name: shellcheck
         run: >-
           shellcheck -x tools/*.sh tools/bin/selsudo tests/live/*.sh testvm/bin/*
