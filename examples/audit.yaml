@@ -1,0 +1,24 @@
+# Auditors: read the logs, change nothing.
+#
+# Replaces a sudo rule such as
+#   %auditors ALL=(root) /usr/bin/less /var/log/*, /usr/bin/journalctl
+# where "!sh" in less starts an unrestricted root shell.
+#
+# Adapt: the group and the types. ls -Z /var/log shows the type of each log. Logs of type var_log_t need no
+# line of their own, logs: [journal] covers them.
+name: audit
+roles:
+  auditor:
+    group: auditors
+    description: Reads the logs, changes nothing
+    logs: [journal]                   # journalctl, and /var/log/messages, secure and maillog
+    types:                            # logs with a type of their own
+      - {type: cron_log_t, access: read}
+      - {type: httpd_log_t, access: read}
+      - {type: rpm_log_t, access: read}
+      - {type: sssd_var_log_t, access: read}
+    policy:
+      - logging_read_audit_log        # /var/log/audit; generate warns about every policy line
+    commands:
+      - /usr/bin/less
+      - /usr/bin/ls

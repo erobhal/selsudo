@@ -1,0 +1,20 @@
+# Operators: restart the application services and read the journal.
+#
+# Replaces a sudo rule such as
+#   %operators ALL=(root) /usr/bin/systemctl restart *, /usr/bin/journalctl
+# where "restart *" includes sshd and auditd. Here every service is named. start and stop together also
+# give restart.
+#
+# Adapt: the group and the services. One file can serve servers with different services: a unit that is
+# missing on a server does no harm there.
+name: ops
+roles:
+  operator:
+    group: operators
+    description: Starts, stops, restarts and shows the application services
+    services:
+      - {unit: nginx.service, allow: [start, stop, status]}
+      - {unit: exampleapp.service, allow: [start, stop, status]}
+      - {unit: postgresql.service, allow: [start, stop, status]}
+    logs: [journal]
+    commands: []                      # only systemctl for the services, and journalctl

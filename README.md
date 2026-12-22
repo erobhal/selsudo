@@ -99,7 +99,8 @@ wrote out/el9
 
 The two warnings are expected: [examples/myapp.yaml](examples/myapp.yaml) leaves out `commands` on purpose, so
 that the live tests show SELinux alone holding the roles back. Section 2 describes the role file, section 3 what
-was written, and section 4 how to get it onto servers.
+was written, and section 4 how to get it onto servers. For roles of your own, start with
+[Adapting selsudo to your environment](docs/adapting.md) and the other files in [examples](examples).
 
 `selsudo lint`, `web` and `check` also run outside the build container, with Python 3.9 or later:
 

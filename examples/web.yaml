@@ -1,0 +1,20 @@
+# Web server administrators: run nginx, edit its configuration, read its logs.
+#
+# Replaces a sudo rule such as
+#   %webadmins ALL=(root) /usr/bin/systemctl * nginx, /usr/bin/vim /etc/nginx/*
+# where ":!sh" in vim starts an unrestricted root shell. In the role that shell may still only touch nginx.
+#
+# Adapt: the group, the unit and the paths. For Apache: httpd.service, /etc/httpd and /var/log/httpd.
+name: web
+roles:
+  webadmin:
+    group: webadmins
+    description: Runs nginx, edits its configuration, reads its logs
+    files:
+      - {path: "/etc/nginx(/.*)?", access: manage}
+      - {path: "/var/log/nginx(/.*)?", access: read}
+    services:
+      - {unit: nginx.service, allow: [start, stop, reload, status]}
+    commands:
+      - /usr/bin/vim /etc/nginx/*
+      - /usr/bin/tail -f /var/log/nginx/*
