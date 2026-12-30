@@ -2,6 +2,16 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Security
+
+- Role files and the absent list are read more strictly, by `generate`, `lint` and `selsudo web` alike. Refused:
+  characters that can hide text from a reviewer (line breaks other than LF and CRLF, control characters,
+  invisible characters and ones that reorder text), a key that appears twice, YAML aliases, anchors and merge
+  keys, symlinks, and files over 64 KiB. A file that is not UTF-8 or is nested too deeply gives an error
+  instead of a traceback.
+
 ## [0.11.0] - 2026-12-17
 
 ### Added

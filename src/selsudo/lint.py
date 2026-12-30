@@ -55,11 +55,18 @@ def read_entry(rolefile: str | Path, check_dir: str | Path | None = None) -> Ent
 
 
 def read_absent(path: str | Path | None) -> set[str]:
-    """Names to declare with ensure => absent: whitespace separated, # starts a comment."""
-    if path is None or not Path(path).exists():
+    """Names to declare with ensure => absent: whitespace separated, # starts a comment. No file means none;
+    one that is a symlink or hides text is an error, as for role files."""
+    from selsudo.model import RoleFileError, read_plain
+
+    if path is None or not (Path(path).exists() or Path(path).is_symlink()):
         return set()
+    try:
+        text = read_plain(path)
+    except RoleFileError as e:
+        raise LintError(e.problems) from e
     names: set[str] = set()
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in text.split("\n"):
         names.update(line.split("#", 1)[0].split())
     return names
 

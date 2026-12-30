@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -678,14 +679,84 @@ def _allow_list_role(rname: str, group: str, desc: str, r: dict, w: str, problem
     return role
 
 
+# A role file is a page of text. The limit keeps the checks quick whatever is in it.
+MAX_FILE = 64 * 1024
+
+
+def _hidden(char: str) -> bool:
+    """Characters a reviewer's tool may not show as they are: control characters and line breaks other than
+    LF (PyYAML and splitlines end a comment at some of them, git diff does not), and invisible characters or
+    ones that reorder text."""
+    return char not in "\n\t" and unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp")
+
+
+def read_plain(path: str | Path) -> str:
+    """The text of a role file or absent list, with LF line ends. Raises RoleFileError unless it is a small,
+    regular UTF-8 file whose text a reviewer sees the same way as the parser. Symlinks are refused: in a git
+    working copy they come from whoever could push, and point anywhere on this host."""
+    path = Path(path)
+    try:
+        if path.is_symlink() or not path.is_file():
+            if not path.is_symlink() and not path.exists():
+                raise RoleFileError([f"{path}: no such file"])
+            raise RoleFileError([f"{path}: not a regular file (symlinks are not followed)"])
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_FILE + 1)
+    except OSError as e:
+        raise RoleFileError([f"{path}: {e}"]) from e
+    if len(raw) > MAX_FILE:
+        raise RoleFileError([f"{path}: larger than {MAX_FILE // 1024} KiB"])
+    try:
+        text = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeDecodeError as e:
+        raise RoleFileError([f"{path}: not UTF-8 text ({e.reason} at byte {e.start})"]) from e
+    problems = [f"{path}: line {n}: the character U+{ord(c):04X} is not allowed: it can hide text from a reviewer"
+                for n, line in enumerate(text.split("\n"), 1) for c in dict.fromkeys(filter(_hidden, line))]
+    if problems:
+        raise RoleFileError(problems)
+    return text
+
+
+class _Loader(yaml.SafeLoader):
+    """Plain YAML only. An alias lets a small file stand for a huge one, and of a repeated key PyYAML keeps the
+    last without a word, so the file would say one thing and do another."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        event = self.peek_event()
+        if getattr(event, "anchor", None) is not None:
+            self._no_references(event.start_mark)
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict:
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                self._no_references(key_node.start_mark)
+            if not isinstance(key_node, yaml.ScalarNode):
+                continue  # a list or mapping as a key: refused by PyYAML itself
+            key = self.construct_object(key_node)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(None, None, f"{key!r} appears twice", key_node.start_mark)
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+    @staticmethod
+    def _no_references(mark: Any) -> None:
+        raise yaml.composer.ComposerError(None, None, "aliases, anchors and merge keys (*, &, <<) are not allowed",
+                                          mark)
+
+
 def load(path: str | Path, force: bool = False) -> Config:
     path = Path(path)
     # The file name is written into comments of the generated files: odd characters could add lines there.
     if not _SOURCE.fullmatch(path.name):
         raise RoleFileError([(f"{path.name!r}: role file names may only contain letters, digits, '.', '_' "
                              "and '-', and must not start with '-'")])
+    text = read_plain(path)
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as e:
+        data = yaml.load(text, Loader=_Loader)  # a SafeLoader
+    except RecursionError as e:
+        raise RoleFileError([f"{path}: nested too deeply"]) from e
+    except (yaml.YAMLError, ValueError) as e:  # ValueError: a date or number that is none, such as 2026-99-99
         raise RoleFileError([f"{path}: {e}"]) from e
     return from_dict(data, source=path.name, force=force)

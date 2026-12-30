@@ -149,6 +149,8 @@ roles:
       - /usr/bin/tail -n 200 /var/log/myapp/*
 ```
 
+- The file is plain YAML that reads the same to a reviewer as to selsudo: no repeated keys, aliases, anchors or
+  merge keys, no invisible or control characters, at most 64 KiB, and not a symlink.
 - `connect` lists services the role may use as a client, by name. selsudo knows `postgresql`: connect to
   the server through its Unix socket and search `postgresql_db_t` directories, with the platform's own interfaces
   (`postgresql_stream_connect`, `postgresql_search_db`). It never gives the database's files: `psql` may warn
