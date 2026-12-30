@@ -193,7 +193,7 @@ With Puppet, in the control repository.
 
 ## 3. Check it
 
-Follow "Check it" in [stage 1 of the short guide](short-guide.md#stage-1-decide-where-the-logs-go). If nothing arrives:
+Follow [1.1 in the short guide](short-guide.md#11-send-the-logs-to-a-log-server). If nothing arrives:
 
 | Check | How |
 |---|---|

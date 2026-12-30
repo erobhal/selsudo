@@ -22,7 +22,7 @@ services. selsudo writes an SELinux policy and a sudo rule from it. The web admi
 
 **What it does not do.** selsudo makes sudo clearly safer, not perfect. A role that may both change a service's
 configuration and restart the service can also do what that service can do. From a shell in vim, a role with services
-can also turn any service on or off at boot. Automation accounts are not covered.
+can also turn any service on or off at boot, rsyslog included: let Puppet manage the important ones. Automation accounts are not covered.
 The known gaps are listed in the [README, section 6](../README.md#6-what-selsudo-does-not-protect-against). It is
 tested in a lab, not yet in production.
 
@@ -51,7 +51,7 @@ Your environment probably differs somewhere. This is what the guide takes for gr
 | **An administration host** with git, Docker and internet access. The policies are built there, in containers | Any Linux machine that you trust as much as your servers. The servers themselves need neither Docker nor internet access |
 | **A git service** where a change is reviewed before it is merged | Any git server works. Then the review is a rule you agree on, not something the service enforces |
 | **A way back**: a snapshot or backup of each server, and a console that does not depend on SSH | Get this first |
-| **A central log server** | Recommended, not required. [Stage 1](#stage-1-decide-where-the-logs-go) shows what it gives, how to set one up, and how to do without |
+| **A central log server** | [Setting up a log server](log-server.md) shows how. The roles work without one, but then the traceability in [stage 1](#stage-1-make-every-root-action-traceable) is not met |
 
 ## The layout in the examples
 
@@ -69,7 +69,7 @@ Your environment probably differs somewhere. This is what the guide takes for gr
          | policies, sudo rules, settings
          v
    +------------+     sudo and audit messages, TLS     +---------------------+
-   |   web01    | -----------------------------------> |  log01 (optional)   |
+   |   web01    | -----------------------------------> |  log01              |
    |   nginx    |                                      |  a copy of the logs |
    +------------+                                      +---------------------+
          ^
@@ -81,7 +81,7 @@ Your environment probably differs somewhere. This is what the guide takes for gr
 | `web01` | The server that gets a role. nginx on Rocky 9 | Yes. Start with one, preferably a test server |
 | `admin01` | The administration host. The roles are built here, and reach the servers through Puppet | Yes, but it can be a machine you already have |
 | `puppet01` | The Puppet server | Yes, for this guide |
-| `log01` | The log server | No |
+| `log01` | The log server | Yes, for traceability. The roles work without it |
 | `alice` | An administrator with full root, who is in no role group | Yes, at least one |
 | `bob` | A member of the group `webadmins` | Yes, a real person or a test account |
 
@@ -91,7 +91,7 @@ other servers do not have it there. Replace the names with your own. Git reposit
 
 ## Where to start
 
-Do stage 1 first in every case. If you already have a log server, it takes a few minutes. Then:
+Do stage 1 first in every case. Then:
 
 | Your servers today | Go on with |
 |---|---|
@@ -115,44 +115,107 @@ deployed the branch yet, and the run used production instead: wait and try again
 expect, have the change reviewed and merged, wait for r10k, and run `sudo /opt/puppetlabs/bin/puppet agent -t`.
 Below this is called **roll out**.
 
-## Stage 1: Decide where the logs go
+## Stage 1: Make every root action traceable
 
-selsudo works without a log server. Nothing in stages 2 and 3 needs one. It is still worth having, because selsudo and
-the log server do different things: **selsudo limits what someone can do, and the log server shows what they did.**
+**The requirement:** everything done as root can be tied to a person, and the person who did it cannot change the record.
 
-| | With a log server | Without |
+sudo's own log is not enough. It shows the command that sudo starts, not what that command starts in its turn: for the
+vim rule above it says `vim`, whatever was run from the shell. It is also kept on the same server, where root can edit it.
+Three parts together meet the requirement:
+
+| Part | What it adds | Where |
 |---|---|---|
-| Someone with full root edits the logs | The copy is still there. They can stop new messages, but not change what was already sent | The evidence can be gone |
-| Someone tries something their role denies | You see it for all servers in one place | You look on each server |
-| Finding out what SELinux would stop (stage 2) | Every record is kept, for as long as you choose | By default the server keeps about 40 MB of audit records. On a busy server that may not last a week |
-| You are locked out of a server | You can still read why | You need the console |
-| People whose job is to read logs | Can read them on the log server, without sudo on the others | Need a role on each server |
+| Audit rule | Every program that runs as root, with the person who logged in, also after sudo and from a shell in vim | 1.2 |
+| Log server | A copy that root on `web01` cannot change | 1.1 |
+| selsudo | What is outside the role is denied, and the attempt is recorded. A role that is not full root cannot edit the log files either | Stage 3 |
 
-Choose one:
+The first two work without selsudo, for every server and every sudo rule. Do them first.
 
-- **You have a log server.** Check that it gets what you need, below.
-- **You want one.** [Setting up a log server](log-server.md) shows both ends: the server that receives and the servers
-  that send. Then come back and check it.
-- **You do without for now.** Go on to stage 2. Where the guide mentions `log01`, it also says what to do instead. You
-  can add a log server at any time later, without changing the roles.
+### 1.1 Send the logs to a log server
 
-**Check it.** On `web01`, as `alice`:
+If you do not have one, [Setting up a log server](log-server.md) shows both the server that receives and the servers that
+send. It needs syslog, with sudo's messages, and the audit records.
+
+If you have one, check that it gets both. On `web01`, as `alice`:
 
 ```bash
 sudo auditctl -m "short guide test"
 ```
 
-On `log01`, as root, look for both the sudo command and the audit record. Adjust the paths to how your log server sorts
-messages:
+On `log01`, as root. Adjust the paths to how your log server sorts messages:
 
 ```bash
 grep 'short guide test' /var/log/remote/web01/sudo.log
 grep 'short guide test' /var/log/remote/web01/audit.log
 ```
 
-**Done when** both are found, or you have decided to do without. With a log server, consider the
-[audit rules](implementation-guide.md#step-3-record-every-command-that-runs-as-root-on-behalf-of-a-person) that record
-every command run as root too: sudo itself only logs the command it starts, not what a shell in vim does afterwards.
+Both must be found.
+
+> **Without a log server** stages 2 and 3 still work, but the requirement is not met: whoever has full root can delete
+> the record. The server also keeps only about 40 MB of audit records by default, and then deletes the oldest. Where the
+> guide uses `log01`, look in `/var/log/secure` and `/var/log/audit/audit.log` on the server instead.
+
+### 1.2 Record what runs after sudo
+
+1. Create `modules/profile/files/audit/50-privileged-commands.rules`:
+
+   ```text
+   ## Every program started as root on behalf of a person who logged in.
+   ## auid>=1000: people, not system services. auid!=unset: skip processes started at boot.
+   -a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k privileged-cmd
+   -a always,exit -F arch=b32 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k privileged-cmd
+   ```
+
+   `auid` is the person who logged in. It stays the same when sudo switches to root. Adjust 1000 if your people have
+   UIDs in another range.
+
+2. Create `modules/profile/manifests/audit.pp`, and `include profile::audit` in the profile that every server gets:
+
+   ```puppet
+   # @summary Audit rules: record every program that runs as root on behalf of a person.
+   class profile::audit {
+     file { '/etc/audit/rules.d/50-privileged-commands.rules':
+       ensure  => file,
+       owner   => 'root',
+       group   => 'root',
+       mode    => '0600',
+       content => file('profile/audit/50-privileged-commands.rules'),
+       notify  => Exec['load audit rules'],
+     }
+
+     # augenrules combines all files in /etc/audit/rules.d/ and loads them into the kernel.
+     exec { 'load audit rules':
+       command     => '/usr/sbin/augenrules --load',
+       refreshonly => true,
+     }
+   }
+   ```
+
+3. Roll out, first on `web01`. Afterwards `sudo auditctl -l | grep privileged-cmd` lists both rules.
+
+### 1.3 Prove it
+
+Do what the old rule makes possible, and follow it on the log server. On `web01`, as `bob`, with a new login:
+
+```bash
+sudo vim /etc/nginx/nginx.conf        # in vim: :!id   and then :q!
+```
+
+On `log01`, as root:
+
+```bash
+grep 'bob' /var/log/remote/web01/sudo.log | grep COMMAND= | tail -n 1
+grep 'key="privileged-cmd"' /var/log/remote/web01/audit.log | grep 'AUID="bob"' | tail -n 5
+```
+
+The first line says only `COMMAND=/usr/bin/vim /etc/nginx/nginx.conf`. The records after it show the shell that vim
+started and `exe="/usr/bin/id"`, both with `AUID="bob"` and `UID="root"`.
+
+**Done when** you can follow bob from sudo to `id` on the log server.
+
+**What is not recorded:** commands built into the shell, such as `echo` and `cd`, and what was changed inside a file. For
+the configuration, Puppet or git shows that. Logins straight to root have no person behind them, so close that way in.
+Someone with full root can stop the logging, but not change what has already been sent.
 
 ## Stage 2: Turn on SELinux
 
@@ -520,6 +583,16 @@ In vim, try the way out that the old rule had:
 | `:q!` | Leaves vim |
 
 This is the test that matters. `sudo cat /etc/shadow` on its own proves little, since sudo refuses it already.
+
+The attempt is on the log server too, tied to bob. On `log01`, as root:
+
+```bash
+grep 'AUID="bob"' /var/log/remote/web01/audit.log | grep 'exe="/usr/bin/cat"' | tail -n 1
+grep 'scontext=webadmin_u' /var/log/remote/web01/audit.log | grep 'name="shadow"' | tail -n 1
+```
+
+The first has bob's name and `success=no`, and the second says what SELinux denied. Both have the same number in
+`msg=audit(...)`, which shows that they are the same event.
 
 Some things look different in the role, and are normal: vim starts without the system settings and remembers no history,
 and `systemctl status` shows no log lines.
