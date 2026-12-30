@@ -20,16 +20,6 @@ was opened.
 services. selsudo writes an SELinux policy and a sudo rule from it. The web administrators still run
 `sudo vim /etc/nginx/nginx.conf`, but a shell started from vim is held to the same limits as the role.
 
-**What you need**
-
-| | |
-|---|---|
-| Servers | Rocky Linux 9 or 10. RHEL and AlmaLinux 9 and 10 should work the same, but are not tested |
-| Puppet or OpenVox 8 | A control repository deployed with r10k, with the modules `puppet-selinux` 6.x, `puppetlabs-stdlib` 9 or 10, and `puppet-systemd` |
-| An administration host | With git and Docker. The policies are built there, in containers |
-| Groups | One per role, local or from LDAP. A person may be in only one role group per server: with two, only the first one works |
-| A way back | A snapshot or backup of each server, and a console that does not depend on SSH |
-
 **What it does not do.** selsudo makes sudo clearly safer, not perfect. A role that may both change a service's
 configuration and restart the service can also do what that service can do. From a shell in vim, a role with services
 can also turn any service on or off at boot. Automation accounts are not covered.
@@ -47,20 +37,69 @@ tested in a lab, not yet in production.
 | Boolean | A ready-made on/off switch in the SELinux policy |
 | `webadmin_u`, `webadmin_r`, `webadmin_t` | The SELinux user, role and domain that selsudo makes for the role `webadmin`. `unconfined_u` is what people have without selsudo: no limits |
 
+## What the guide assumes
+
+Your environment probably differs somewhere. This is what the guide takes for granted, and what to do if it is not so.
+
+| The guide assumes | If you do not have it |
+|---|---|
+| **Servers with Rocky Linux 9 or 10**, with SELinux in any mode, also off | RHEL and AlmaLinux 9 and 10 should work the same, but are not tested. Other systems need [work in selsudo](../README.md#adding-another-operating-system) |
+| **Personal accounts**: people log in as themselves over SSH and use sudo | Needed. With a shared account, or logins straight to root, there is no group to give a role to |
+| **One group per role**, local or from LDAP | Create the groups first. Someone may be in only one role group per server: with two, only the first one works |
+| **Puppet or OpenVox 8**, with a control repository deployed with r10k and the modules `puppet-selinux` 6.x, `puppetlabs-stdlib` 9 or 10, and `puppet-systemd` | The roles can be [installed by hand or with another tool](../README.md#4-deploy-puppet), in the order that the README gives. This guide does not show how |
+| **Your sudo rules are managed in Puppet** | Where the guide says to remove a rule in Puppet, remove it by hand on the server |
+| **An administration host** with git, Docker and internet access. The policies are built there, in containers | Any Linux machine that you trust as much as your servers. The servers themselves need neither Docker nor internet access |
+| **A git service** where a change is reviewed before it is merged | Any git server works. Then the review is a rule you agree on, not something the service enforces |
+| **A way back**: a snapshot or backup of each server, and a console that does not depend on SSH | Get this first |
+| **A central log server** | Recommended, not required. [Stage 1](#stage-1-decide-where-the-logs-go) shows what it gives, how to set one up, and how to do without |
+
+## The layout in the examples
+
+```text
+   you: control repository and role repository (git, with review)
+         |                                      ^
+         | r10k                                 | role files and built policies
+         v                                      |
+   +------------+                        +-------------+
+   |  puppet01  |                        |   admin01   |
+   |  Puppet    |                        |  git, Docker|
+   |  server    |                        |  selsudo    |
+   +------------+                        +-------------+
+         |
+         | policies, sudo rules, settings
+         v
+   +------------+     sudo and audit messages, TLS     +---------------------+
+   |   web01    | -----------------------------------> |  log01 (optional)   |
+   |   nginx    |                                      |  a copy of the logs |
+   +------------+                                      +---------------------+
+         ^
+         | SSH: alice (full root), bob (webadmins)
+```
+
+| Name | What it is | Needed? |
+|---|---|---|
+| `web01` | The server that gets a role. nginx on Rocky 9 | Yes. Start with one, preferably a test server |
+| `admin01` | The administration host. The roles are built here, and reach the servers through Puppet | Yes, but it can be a machine you already have |
+| `puppet01` | The Puppet server | Yes, for this guide |
+| `log01` | The log server | No |
+| `alice` | An administrator with full root, who is in no role group | Yes, at least one |
+| `bob` | A member of the group `webadmins` | Yes, a real person or a test account |
+
+`admin01` and `puppet01` can be the same machine, but keep the log server on its own: its value is that those with root on the
+other servers do not have it there. Replace the names with your own. Git repositories are shown as
+`git@git.example.com:infra/NAME.git`.
+
 ## Where to start
 
-| Your servers today | Start at |
+Do stage 1 first in every case. If you already have a log server, it takes a few minutes. Then:
+
+| Your servers today | Go on with |
 |---|---|
 | `getenforce` says `Disabled` | Stage 2 |
 | `getenforce` says `Permissive` | Stage 2: item 1, then item 4 |
 | `getenforce` says `Enforcing` | Stage 3 |
 
-Do stage 1 first in every case. If your logging already works, it takes a few minutes. Each stage is useful on its
-own, so you can stop after any of them.
-
-The examples use `web01` (nginx, Rocky 9), `admin01` (the administration host), `log01` (the log server), `alice`
-(full root) and `bob` (in the group `webadmins`). Replace the names with your own. Git repositories are shown as
-`git@git.example.com:infra/NAME.git`.
+Each stage is useful on its own, so you can stop after any of them.
 
 **Every change to the control repository takes the same path.** Make it in your clone, on the computer where you
 normally work with Puppet. The guide keeps profiles in `modules/profile/`; if yours are elsewhere, such as
@@ -76,30 +115,44 @@ deployed the branch yet, and the run used production instead: wait and try again
 expect, have the change reviewed and merged, wait for r10k, and run `sudo /opt/puppetlabs/bin/puppet agent -t`.
 Below this is called **roll out**.
 
-## Stage 1: Send the logs somewhere safe
+## Stage 1: Decide where the logs go
 
-Someone with root on a server can edit its logs. Keep a copy on another server before you change how people get
-root. You will also need the audit records in stage 2.
+selsudo works without a log server. Nothing in stages 2 and 3 needs one. It is still worth having, because selsudo and
+the log server do different things: **selsudo limits what someone can do, and the log server shows what they did.**
 
-1. On `web01`, as `alice`:
+| | With a log server | Without |
+|---|---|---|
+| Someone with full root edits the logs | The copy is still there. They can stop new messages, but not change what was already sent | The evidence can be gone |
+| Someone tries something their role denies | You see it for all servers in one place | You look on each server |
+| Finding out what SELinux would stop (stage 2) | Every record is kept, for as long as you choose | By default the server keeps about 40 MB of audit records. On a busy server that may not last a week |
+| You are locked out of a server | You can still read why | You need the console |
+| People whose job is to read logs | Can read them on the log server, without sudo on the others | Need a role on each server |
 
-   ```bash
-   sudo auditctl -m "short guide test"
-   ```
+Choose one:
 
-2. On `log01`, look for both the sudo command and the audit record. Adjust the paths to how your log server sorts
-   messages:
+- **You have a log server.** Check that it gets what you need, below.
+- **You want one.** [Setting up a log server](log-server.md) shows both ends: the server that receives and the servers
+  that send. Then come back and check it.
+- **You do without for now.** Go on to stage 2. Where the guide mentions `log01`, it also says what to do instead. You
+  can add a log server at any time later, without changing the roles.
 
-   ```bash
-   grep 'short guide test' /var/log/remote/web01/sudo.log
-   grep 'short guide test' /var/log/remote/web01/audit.log
-   ```
+**Check it.** On `web01`, as `alice`:
 
-**Done when** both are found. If not, the full guide shows
-[how to forward syslog over TLS](implementation-guide.md#step-1-check-that-sudo-messages-reach-the-log-server) and
-[how to forward audit records](implementation-guide.md#step-2-check-that-audit-records-reach-the-log-server). It also
-has [audit rules](implementation-guide.md#step-3-record-every-command-that-runs-as-root-on-behalf-of-a-person) that
-record every command run as root, which is worth adding.
+```bash
+sudo auditctl -m "short guide test"
+```
+
+On `log01`, as root, look for both the sudo command and the audit record. Adjust the paths to how your log server sorts
+messages:
+
+```bash
+grep 'short guide test' /var/log/remote/web01/sudo.log
+grep 'short guide test' /var/log/remote/web01/audit.log
+```
+
+**Done when** both are found, or you have decided to do without. With a log server, consider the
+[audit rules](implementation-guide.md#step-3-record-every-command-that-runs-as-root-on-behalf-of-a-person) that record
+every command run as root too: sudo itself only logs the command it starts, not what a shell in vim does afterwards.
 
 ## Stage 2: Turn on SELinux
 
@@ -158,8 +211,9 @@ at a time.
    ps -eZ | grep unconfined_service_t
    ```
 
-   `-ts boot` shows only what happened since the last boot. If the server was restarted during the week, look for older
-   records on the log server: `grep type=AVC /var/log/remote/web01/audit.log`.
+   `-ts boot` shows only what happened since the last boot. If the server was restarted during the week, use
+   `-ts week-ago` instead, or look on the log server: `grep type=AVC /var/log/remote/web01/audit.log`. Without a log
+   server, look every day or two, since the oldest records are deleted when the audit log is full.
 
    A few files under `/run` are normal in the second list. The Puppet agent is normal in the third, and other
    programs there keep working as before.
@@ -532,6 +586,7 @@ monitoring can run it. In that case, let Puppet install the file on the servers,
 | | |
 |---|---|
 | [Adapting selsudo](adapting.md) | From your sudo rule to a role that works |
+| [Setting up a log server](log-server.md) | Both ends, with rsyslog and TLS |
 | [README](../README.md) | Every key in the role file, and the known gaps |
 | [Full implementation guide](implementation-guide.md) | Every step with its reason, real output and troubleshooting |
 | [Administrator manual](manual/admin-manual.html) | How each part works and how to check it. Open it in a browser from your clone |
