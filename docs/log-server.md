@@ -3,44 +3,41 @@
 A small log server for the [short guide](short-guide.md), with rsyslog, which Rocky Linux already uses. Every server
 sends a copy of its syslog messages and audit records over TLS, and the log server files them per server. If you already
 have a log system, such as Graylog, Splunk or an ELK stack, use that instead: only the [sending part](#2-the-servers-that-send)
-applies, with the port and format your system wants.
+applies, with the port and format your system wants. If your servers already send their syslog there, you only need the
+package `audispd-plugins` and the last two blocks of `logging.pp`.
 
-> **What is tested.** The sending part, and how the messages are sorted, run in a lab on Rocky Linux 9 and 10. There
-> the log server is a container on Rocky Linux 9, without SELinux and a firewall. The replacement of odd characters in
-> server names, the firewall rule and the log rotation below have not been run there.
+> The firewall rule, the log rotation and the cleaning of server names (`secpath-replace`) below have not been tested.
 
 ```text
-   web01, db01, ...                                  log01
+   your servers                                      the log server
    +---------------------------+                     +--------------------------------------+
    | sudo --> rsyslog --------------- TLS, 6514 ---> | rsyslog                              |
-   | auditd --> audisp-syslog  |                     |   /var/log/remote/web01/sudo.log     |
-   |             --> rsyslog   |                     |   /var/log/remote/web01/audit.log    |
-   +---------------------------+                     |   /var/log/remote/web01/secure       |
-     keeps its own logs too                          |   /var/log/remote/web01/messages     |
+   | auditd --> audisp-syslog  |                     |   /var/log/remote/SERVER/sudo.log    |
+   |             --> rsyslog   |                     |   /var/log/remote/SERVER/audit.log   |
+   +---------------------------+                     |   /var/log/remote/SERVER/secure      |
+     keeps its own logs too                          |   /var/log/remote/SERVER/messages    |
                                                      +--------------------------------------+
 ```
 
-**Before you start**
+**Before you start**, replace `logserver.example.com`, `SERVER` and `192.0.2.0/24` with your own everywhere below. You need:
 
-- **A server of its own**, here `log01.example.com` with Rocky Linux 9 or 10. Few people should have root there, and
-  preferably not the same people as on the other servers: that is the point of it. Remember that whoever can change your
-  Puppet code can also change the servers it manages.
-- **Disk space.** The audit log is the largest part. In the lab a small web server sent about 30 MB in three weeks. A
-  busy one, or one with rules that record every command, sends much more.
-- **A certificate** for the name `log01.example.com`, with its key, from a CA that your servers trust. Without one,
+- **A server of its own**, with Rocky Linux 9 or 10. Few people should have root there, and preferably not the same people
+  as on the other servers: that is the point of it.
+- **Disk space.** The audit log is the largest part. A small web server can send about 10 MB in a week, and a busy one much more.
+- **A certificate** for the name `logserver.example.com`, with its key, from a CA that your servers trust. Without one,
   anybody on the network could pretend to be the log server.
 - **The same time everywhere**, with chronyd, or you cannot put events from different servers in order.
 
 ## 1. The log server
 
-On `log01`, as root:
+On the log server, as root:
 
 1. Install the TLS support, and put the certificate and the key in place:
 
    ```bash
    dnf install rsyslog rsyslog-openssl
-   install -m 0644 log01.crt /etc/pki/tls/certs/log01.crt
-   install -m 0600 log01.key /etc/pki/tls/private/log01.key
+   install -m 0644 logserver.crt /etc/pki/tls/certs/logserver.crt
+   install -m 0600 logserver.key /etc/pki/tls/private/logserver.key
    ```
 
 2. Create `/etc/rsyslog.d/10-remote.conf`:
@@ -50,8 +47,8 @@ On `log01`, as root:
    global(
        defaultNetstreamDriver="ossl"
        defaultNetstreamDriverCAFile="/etc/pki/tls/certs/ca-bundle.crt"
-       defaultNetstreamDriverCertFile="/etc/pki/tls/certs/log01.crt"
-       defaultNetstreamDriverKeyFile="/etc/pki/tls/private/log01.key"
+       defaultNetstreamDriverCertFile="/etc/pki/tls/certs/logserver.crt"
+       defaultNetstreamDriverKeyFile="/etc/pki/tls/private/logserver.key"
    )
 
    module(load="imtcp" streamDriver.name="ossl" streamDriver.mode="1" streamDriver.authMode="anon")
@@ -79,8 +76,7 @@ On `log01`, as root:
    ```
 
    `anon` means that the log server takes messages from anyone who can reach the port. That is why the firewall in item 4
-   matters. The name of a directory is what the sender says it is called, so a server could also write as another one.
-   To rule that out, give every server a certificate of its own, and use `x509/name` with the names you allow here too.
+   matters.
 
 3. Check the file and start:
 
@@ -119,11 +115,11 @@ On `log01`, as root:
 
    `logrotate --debug /etc/logrotate.d/remote` shows what it would do, without doing it.
 
-If Puppet manages `log01` too, put the same files there instead.
+If Puppet manages the log server too, put the same files there instead.
 
 ## 2. The servers that send
 
-With Puppet, in the control repository.
+Start a [change in Puppet](short-guide.md#how-to-make-a-change-in-puppet) (part A).
 
 1. Create `modules/profile/templates/rsyslog-forward.conf.epp`:
 
@@ -135,7 +131,7 @@ With Puppet, in the control repository.
           streamDriver="ossl" streamDriverMode="1" streamDriverAuthMode="x509/name"
           streamDriverPermittedPeers="<%= $server %>"
           streamDriver.CAFile="/etc/pki/tls/certs/ca-bundle.crt"
-          queue.type="LinkedList" queue.filename="fwd_log01" queue.maxDiskSpace="256m"
+          queue.type="LinkedList" queue.filename="fwd_logserver" queue.maxDiskSpace="256m"
           queue.saveOnShutdown="on" action.resumeRetryCount="-1")
    ```
 
@@ -149,7 +145,7 @@ With Puppet, in the control repository.
    #
    # @param server the central log server
    class profile::logging (
-     String[1] $server = 'log01.example.com',
+     String[1] $server = 'logserver.example.com',
    ) {
      package { ['rsyslog', 'rsyslog-openssl', 'audispd-plugins']:
        ensure => installed,
@@ -185,28 +181,30 @@ With Puppet, in the control repository.
    }
    ```
 
+   If your Puppet code already manages `rsyslog`, delete the `service` block and `'rsyslog'` from the list of packages.
+
 3. If the certificate comes from a CA of your own, the servers must trust it: the CA's certificate in
    `/etc/pki/ca-trust/source/anchors/`, and then `update-ca-trust`.
 
-4. Add `include profile::logging` to the servers that should send, and [roll out](short-guide.md#how-to-make-a-change-in-puppet), one
-   server first. Do not include it on `log01` itself.
+4. Add `include profile::logging` to the servers that should send, and finish with parts B and C, one server
+   first. Do not include it on the log server itself.
 
 ## 3. Check it
 
-On `web01`, run `sudo auditctl -m "log test"`. Then on `log01`, as root:
+On one of the servers, run `sudo auditctl -m "log test"`. Then on the log server, as root:
 
 ```bash
-grep 'log test' /var/log/remote/web01/sudo.log
-grep 'log test' /var/log/remote/web01/audit.log
+grep 'log test' /var/log/remote/SERVER/sudo.log
+grep 'log test' /var/log/remote/SERVER/audit.log
 ```
 
-Both must be found. If nothing arrives:
+Both must be found. `ls /var/log/remote` shows what your servers are called there. If nothing arrives:
 
 | Check | How |
 |---|---|
 | Does the server send? | `systemctl status rsyslog` on the server. Look for errors about TLS |
-| Does it reach the log server? | `nc -vz log01.example.com 6514` on the server (the package `nmap-ncat`) |
-| Does it trust the certificate? | `openssl s_client -connect log01.example.com:6514 </dev/null` ends with `Verify return code: 0 (ok)` |
+| Does it reach the log server? | `nc -vz logserver.example.com 6514` on the server (the package `nmap-ncat`) |
+| Does it trust the certificate? | `openssl s_client -connect logserver.example.com:6514 </dev/null` ends with `Verify return code: 0 (ok)` |
 | Only the audit records are missing? | `/etc/audit/plugins.d/syslog.conf` says `active = yes`, and auditd got the signal |
 
 The [full guide](implementation-guide.md#part-1-central-logging) shows what the messages look like.

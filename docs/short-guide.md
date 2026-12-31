@@ -34,20 +34,24 @@ selsudo writes the SELinux rules for you. You write a short file that says what 
 
 ## What you need
 
-- **web01**: the server to protect, with nginx. Start with a test server.
-- **admin01**: a Linux machine with git, Docker and internet access. selsudo is built here.
-- **log01**: a log server. If you have none, [set one up](log-server.md) first.
-- **Puppet**, with your Puppet code in git, and the modules `puppet-selinux`, `puppetlabs-stdlib` and `puppet-systemd`.
-- **alice**: an administrator with full root. Must *not* be in the group
-  `webadmins`, because its members lose full root on web01.
-- **bob**: a member of the group `webadmins`.
-- A way to take a snapshot of web01, and to reach it if SSH stops working.
+- A server with Rocky Linux 9 or 10 that you want to protect. Start with a test server.
+- Puppet, with your Puppet code in git, and these modules in your `Puppetfile`: `puppet-selinux`, `puppetlabs-stdlib`
+  and `puppet-systemd`.
+- A Linux machine with git and Docker, where selsudo is built. The guide calls it the **build machine**.
+- A log server that collects the logs from your servers, also the audit log. If you have none, [set one up](log-server.md)
+  first. If you have another system, search there for the same words as in the guide.
+- A group of people who should get limited rights, and someone in it who can help you test.
+- Your own account, with full root and *not* in that group. Members of the group lose full root on the server.
+- A way to take a snapshot of the server, and to reach it if SSH stops working.
 
-Replace the names with your own. For Rocky Linux 10, write `el10` and `EL=10` where the guide says `el9` and `EL=9`.
+The guide uses nginx and a group called `webadmins` as its example. Use your own service and group instead. Replace
+words in capitals, such as `SERVER` and `USER`, with your own names.
+
+For Rocky Linux 10, write `el10` and `EL=10` where the guide says `el9` and `EL=9`.
 
 ## How to make a change in Puppet
 
-You do this five times in the guide. Every time it is the same three parts.
+You do this up to five times in the guide. Every time it is the same three parts.
 
 **A. Start.** On your own computer, in your copy of the Puppet code:
 
@@ -58,7 +62,11 @@ git pull
 git switch -c my_change
 ```
 
-Use a new name instead of `my_change` each time. Now make the change that the step describes.
+Use a new name instead of `my_change` each time, with only small letters, digits and `_`.
+
+Now make the change that the step describes. The guide keeps your own modules in `modules/` and the settings of each
+server in `hiera/nodes/`. Change the paths if yours are different. If a file already exists, add to it instead of
+pasting over it.
 
 **B. Try it.** Save the change and send it to the Puppet server:
 
@@ -68,15 +76,15 @@ git commit -m "Describe the change"
 git push -u origin my_change
 ```
 
-Then on web01, as alice. This only shows what would happen:
+Then on the server. This only shows what would happen:
 
 ```bash
 sudo /opt/puppetlabs/bin/puppet agent -t --noop --environment my_change
 ```
 
-If it says that the environment was not found, wait a few minutes and try again.
+If it says that the environment was not found, wait a few minutes and try again. If there are no red lines, go on.
 
-**C. Do it.** Merge the branch into `production` the way you normally do. Wait a few minutes, and then on web01:
+**C. Do it.** Merge the branch into `production` the way you normally do. Wait a few minutes, and then on the server:
 
 ```bash
 sudo /opt/puppetlabs/bin/puppet agent -t
@@ -117,33 +125,33 @@ class profile::audit {
 EOF
 ```
 
-Then open the file that lists what every server gets, here `modules/profile/manifests/base.pp`. Add the line with
-`include`:
+Then open the class that your server gets, here `modules/profile/manifests/base.pp`, and add this line inside it. Other
+servers that use the same class get the change too. To start with one server, use a class that only it has.
 
 ```puppet
-class profile::base {
   include profile::audit
 ```
 
 Finish with parts B and C.
 
-**Check it.** On web01, as bob:
+**Check it.** Ask someone in the group to log in to the server and run:
 
 ```bash
 sudo vim /etc/nginx/nginx.conf
 ```
 
-In vim, type `:!id` and press Enter. Leave with `:q!`. Then on log01, as root:
+In vim, type `:!id` and press Enter. Leave with `:q!`. Then on the log server, as root:
 
 ```bash
-grep 'key="privileged-cmd"' /var/log/remote/web01/audit.log | grep 'AUID="bob"' | tail -n 5
+grep 'key="privileged-cmd"' /var/log/remote/SERVER/audit.log | grep 'AUID="USER"' | tail -n 5
 ```
 
-You should see `exe="/usr/bin/id"` and `AUID="bob"`. bob ran `id` as root from inside vim, and the log knows it.
+You should see `exe="/usr/bin/id"` and the name of the person. They ran `id` as root from inside vim, and the log knows it.
+(`ls /var/log/remote` shows what your server is called there.)
 
 ## Step 2: Turn on SELinux
 
-On web01, type `getenforce`. If it says `Enforcing`, go to step 3.
+On the server, type `getenforce`. If it says `Enforcing`, go to step 3.
 
 ### 2.1 Let it watch, without stopping anything
 
@@ -166,12 +174,13 @@ class profile::selinux {
 }
 EOF
 
-echo 'selinux::mode: permissive' >> hiera/nodes/web01.example.com.yaml
+echo 'selinux::mode: permissive' >> hiera/nodes/SERVER.yaml
 ```
 
-The last line changes web01's own settings file in Hiera. Use the path that yours has.
+The last line adds to the server's own settings file in Hiera. That file must already exist, often with the full name of
+the server. If it already has a line with `selinux::mode`, change that line instead.
 
-In `base.pp`, add one more line below the one from step 1:
+In `base.pp`, add one more line, below the one from step 1:
 
 ```puppet
   include profile::selinux
@@ -179,7 +188,7 @@ In `base.pp`, add one more line below the one from step 1:
 
 Finish with parts B and C.
 
-Now take a snapshot of web01, and restart it:
+Now take a snapshot of the server, and restart it:
 
 ```bash
 sudo systemctl reboot
@@ -190,7 +199,7 @@ back, `getenforce` says `Permissive`.
 
 ### 2.2 Wait a week, then look
 
-Let web01 work as usual for a week. Then restart nginx, open the website, and ask what SELinux would have stopped:
+Let the server work as usual for a week. Then restart nginx, open the website, and ask what SELinux would have stopped:
 
 ```bash
 sudo systemctl restart nginx
@@ -200,20 +209,21 @@ sudo ausearch -m AVC,USER_AVC -ts week-ago | audit2why
 - **`<no matches>`**: nothing. Go on.
 - **Anything else**: fix it before you go on. The usual reason is files in an unusual place, such as a website in
   `/data/www`. [How to fix it](implementation-guide.md#step-4-fix-the-causes-once-for-every-server-of-the-same-kind).
+  Then restart the server, use it, and run the same command with `-ts boot`.
 
 ### 2.3 Turn it on
 
-Log in to web01 as alice, type `sudo -i`, and leave that window open. It is your way back.
+Log in to the server, type `sudo -i`, and leave that window open. It is your way back.
 
 Start a change in Puppet (part A):
 
 ```bash
-sed -i 's/^selinux::mode:.*/selinux::mode: enforcing/' hiera/nodes/web01.example.com.yaml
+sed -i 's/^selinux::mode:.*/selinux::mode: enforcing/' hiera/nodes/SERVER.yaml
 ```
 
 Finish with parts B and C.
 
-**Check it.** `getenforce` says `Enforcing`, the website works, and you can log in to web01 in a new window.
+**Check it.** `getenforce` says `Enforcing`, the website works, and you can log in to the server in a new window.
 
 **If something stopped working**, type this in the window you left open. SELinux then stops nothing again:
 
@@ -228,7 +238,7 @@ Then go back to 2.2 and look for the reason. When it is fixed, type
 
 ## Step 3: Write the role
 
-A role is a file that says what a group may do. All of step 3 is on admin01, as alice.
+A role is a file that says what a group may do. All of step 3 is on the build machine.
 
 ### 3.1 Prepare, only the first time
 
@@ -249,13 +259,16 @@ mkdir roles
 echo 'tmp/' > .gitignore
 git add .gitignore
 git commit -m "Start the role repository"
-git push -u origin HEAD:main
+git branch -M main
+git push -u origin main
 ```
 
 ### 3.2 Write the file
 
 ```bash
 cd ~/selsudo-roles
+git switch main
+git pull
 git switch -c webadmins
 cat > roles/web.yaml <<'EOF'
 name: web
@@ -276,10 +289,12 @@ EOF
 
 | Part | What it says |
 |---|---|
+| `name` | The same as the name of the file. You use it again in step 4 |
+| `webadmin` | The name of the role |
 | `group` | Who gets the role |
 | `files` | What they may change (`manage`) or only read (`read`). `(/.*)?` means everything in the directory |
 | `services` | Which services they may control |
-| `commands` | What they may run with sudo. The commands for the services are added for you |
+| `commands` | What they may run with sudo. Copy them from your old sudo rule. The commands for the services are added for you |
 
 For something other than nginx, start from [another example](../examples).
 
@@ -291,10 +306,11 @@ rm -rf out site-roles
 cp -r ~/selsudo-roles/roles site-roles
 export SELSUDO_DOCKER="sudo docker" OUT=out
 tools/remote.sh el9 \
-    "selsudo generate --target el9 site-roles/web.yaml && selsudo lint --check out/el9/check --roles-list out/roles.list site-roles/*.yaml"
+    'for f in site-roles/*.yaml; do selsudo generate --target el9 "$f" || exit 1; done
+     selsudo lint --check out/el9/check --roles-list out/roles.list site-roles/*.yaml'
 ```
 
-You should see three lines with `NOTE` and then `wrote out/el9`. `NOTE` is only information. If you see `WARNING` or
+You should see some lines with `NOTE` and then `wrote out/el9`. `NOTE` is only information. If you see `WARNING` or
 `ERROR`, stop and read what it says.
 
 Save the result, and let a colleague review it:
@@ -355,32 +371,34 @@ class profile::selsudo (
 EOF
 ```
 
-And in `base.pp`, one more line, below the other two:
+And in `base.pp`, one more line, below the others:
 
 ```puppet
   include profile::selsudo
 ```
 
-**Copy the role** that you built, and give it to web01:
+**Copy the role** that you built, and give it to the server:
 
 ```bash
-git clone --depth 1 git@git.example.com:infra/selsudo-roles.git /tmp/selsudo-roles
+git clone --depth 1 --branch main git@git.example.com:infra/selsudo-roles.git /tmp/selsudo-roles
 rm -rf modules/profile/files/selsudo
 mkdir -p modules/profile/files/selsudo
 cp -r /tmp/selsudo-roles/out/* modules/profile/files/selsudo/
 rm -rf /tmp/selsudo-roles
 
-cat >> hiera/nodes/web01.example.com.yaml <<'EOF'
+cat >> hiera/nodes/SERVER.yaml <<'EOF'
 profile::selsudo::roles:
   web: present
 EOF
 ```
 
+If the file already has `profile::selsudo::roles:`, only add the line `web: present` below it.
+
 Before you finish the change:
 
-1. Take a snapshot of web01.
-2. Log in to web01 as alice, type `sudo -i`, and leave that window open.
-3. Ask the web administrators to log out of web01.
+1. Take a snapshot of the server.
+2. Log in to the server, type `sudo -i`, and leave that window open.
+3. Ask the web administrators to log out of the server.
 
 Finish with parts B and C. Part C takes about a minute the first time.
 
@@ -389,7 +407,7 @@ could use the new rule to get full root:
 
 ```bash
 loginctl list-users
-sudo loginctl terminate-user bob
+sudo loginctl terminate-user USER
 ```
 
 **If something goes wrong**, change `present` to `absent` in the Hiera file and make that change in Puppet. The old sudo
@@ -397,14 +415,14 @@ rule is still there.
 
 ## Step 5: Test it
 
-On web01, as bob, with a new login. Both should work:
+Ask someone in the group to log in to the server again and try. Both should work:
 
 ```bash
 sudo systemctl --no-ask-password restart nginx
 sudo vim /etc/nginx/nginx.conf
 ```
 
-Now try to break out, in vim:
+Now let them try to break out, in vim:
 
 | Type | You should see |
 |---|---|
@@ -412,25 +430,29 @@ Now try to break out, in vim:
 | `:!cat /etc/shadow` | `Permission denied`, although you are root |
 | `:q!` | vim closes |
 
-The attempt is in the log. On log01, as root:
+The attempt is in the log. On the log server, as root:
 
 ```bash
-grep 'AUID="bob"' /var/log/remote/web01/audit.log | grep 'exe="/usr/bin/cat"' | tail -n 1
+grep 'AUID="USER"' /var/log/remote/SERVER/audit.log | grep 'exe="/usr/bin/cat"' | tail -n 1
 ```
 
-You should see `success=no` and `AUID="bob"`.
+You should see `success=no` and the name of the person.
 
-Good to know for bob: type the commands exactly as they are in the role. With an extra option, such as
-`status nginx --no-pager`, sudo says no.
+Good to know for the group:
+
+- Without `--no-ask-password`, `systemctl` works too, but prints an error that you can ignore.
+- With any other option added, such as `status nginx --no-pager`, sudo says no. `sudo -l` shows the exact commands.
 
 ## Step 6: Remove the old rule
 
-Let the web administrators work for a few days. Then remove the old sudo rule in Puppet, the same way as before.
+Let the web administrators work for a few days. Then remove the old sudo rule with a change in
+Puppet. If the rule is a `file` in Puppet, set `ensure => absent`. If you only delete the code, the rule stays on the
+server.
 
-**Check it.** On web01, as alice:
+**Check it.** On the server, with the name of someone in the group:
 
 ```bash
-sudo -l -U bob
+sudo -l -U USER
 ```
 
 Only the rule with `ROLE=webadmin_r` is left. You are done.
@@ -442,6 +464,5 @@ For other groups and services, go on with [Adapting selsudo](adapting.md).
 | | |
 |---|---|
 | [Adapting selsudo](adapting.md) | Write roles for other services |
-| [Setting up a log server](log-server.md) | If you have none |
 | [Full implementation guide](implementation-guide.md) | Every step with its reason, and help when something goes wrong |
 | [Administrator manual](manual/admin-manual.html) | Daily use: update, change and remove roles. Open it in a browser from your clone |
