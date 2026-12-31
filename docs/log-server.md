@@ -188,12 +188,19 @@ With Puppet, in the control repository.
 3. If the certificate comes from a CA of your own, the servers must trust it: the CA's certificate in
    `/etc/pki/ca-trust/source/anchors/`, and then `update-ca-trust`.
 
-4. Add `include profile::logging` to the servers that should send, and [roll out](short-guide.md#where-to-start), one
+4. Add `include profile::logging` to the servers that should send, and [roll out](short-guide.md#how-to-make-a-change-in-puppet), one
    server first. Do not include it on `log01` itself.
 
 ## 3. Check it
 
-Follow [1.1 in the short guide](short-guide.md#11-send-the-logs-to-a-log-server). If nothing arrives:
+On `web01`, run `sudo auditctl -m "log test"`. Then on `log01`, as root:
+
+```bash
+grep 'log test' /var/log/remote/web01/sudo.log
+grep 'log test' /var/log/remote/web01/audit.log
+```
+
+Both must be found. If nothing arrives:
 
 | Check | How |
 |---|---|
