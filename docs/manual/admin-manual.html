@@ -5,7 +5,7 @@
 <title>selsudo Administrator Manual</title>
 <meta name="author" content="selsudo contributors">
 <meta name="description" content="What selsudo does, how every part fits together, and how to run it">
-<meta name="running-header" content="selsudo 0.11.0 · Administrator Manual">
+<meta name="running-header" content="selsudo 0.12.0 · Administrator Manual">
 <style>
 html { font-family: Carlito, Calibri, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #1B232E; }
 h1, h2, h3 { font-family: Caladea, Cambria, serif; color: #1F2A37; }
@@ -24,7 +24,7 @@ td { border-bottom: 0.3mm solid #D5DBE1; vertical-align: top; }
   <h1>selsudo</h1>
   <div class="sub">Administrator Manual</div>
   <div class="meta">
-selsudo 0.11.0
+selsudo 0.12.0
 Rocky Linux 9 and 10, Puppet or OpenVox 8 with puppet-selinux 6
 selsudo contributors
   </div>
@@ -65,7 +65,7 @@ selsudo contributors
 are, how they get there and in what order, and how to check them. Every file name, output and order shown here
 was taken
 from a real installation on Rocky Linux 9 made with the Puppet module, unless the text says otherwise. Where
-versions 0.9.0 to 0.11.0 changed what is written, the text shown is what version 0.11.0 generates in the build
+versions 0.9.0 to 0.12.0 changed what is written, the text shown is what version 0.12.0 generates in the build
 container, and the text says so.</p>
 <p>It also covers setting things up: requirements, writing role files, generating, deploying with or without
 Puppet, everyday changes and removal. For a short reference, see the repository's <code>README.md</code>. The
@@ -652,7 +652,8 @@ those lines in the review. The three guards still hold: they are constraints, wh
       home directories and so on hold code root runs.</td></tr>
   <tr><td>Sensitive paths, and trees that contain one</td><td><code>/etc/shadow</code>, <code>/etc/passwd</code>,
       <code>/etc/sudoers*</code>, PAM, SSH, SELinux, cron, systemd, <code>/etc/sysconfig</code>,
-      <code>/etc/logrotate.d</code>, package sources, <code>/etc/krb5.conf</code> and more (the full list is
+      <code>/etc/logrotate.d</code>, package sources, <code>/etc/krb5.conf</code>, <code>/etc/authselect</code>,
+      <code>/etc/cloud</code> and more (the full list is
       <code>SENSITIVE_DIRS</code> in <code>model.py</code>): access there leads to root outside the role.</td></tr>
   <tr><td>System directories (<code>/etc</code>, <code>/var/lib</code> …)</td><td>A type of their own would relabel them
       for the whole system.</td></tr>
@@ -662,6 +663,14 @@ those lines in the review. The three guards still hold: they are constraints, wh
   <tr><td>Generic and system-wide types under <code>types</code></td><td>Unrelated files all over the system share
       them. Refused also with <code>--force</code>.</td></tr>
   <tr><td>Risky interfaces under <code>policy</code></td><td>See the table above.</td></tr>
+  <tr><td>Device types under <code>deny_types</code></td><td>The denial covers files, directories and links, not
+      devices. Refused also with <code>--force</code>.</td></tr>
+  <tr><td>Characters that can hide text</td><td>Control characters, line breaks other than LF and CRLF, and invisible
+      or reordering characters: a reviewer could approve something other than what is built. The message gives the
+      line and the character. <code>lint</code> and <code>selsudo web</code> refuse them too, and <code>--force</code>
+      does not help.</td></tr>
+  <tr><td>Reserved names</td><td>A role file may not be called <code>login</code>, <code>login_guard</code>,
+      <code>role_guard</code> or <code>deny_guard</code>: those are selsudo's own modules.</td></tr>
   <tr><td>Form errors</td><td>Unknown keys, patterns, <code>..</code>, a group in two roles, a type name clash
       (<code>/etc/my-app</code> and <code>/etc/my_app</code>), an unknown name under <code>connect</code> or
       <code>logs</code>, a type or interface that the target policy does not have.</td></tr>
@@ -699,6 +708,8 @@ don't make <code>--force</code> the default in a publishing script.</p>
   <li>Deny paths need no <code>--force</code>: denying is never unsafe. A generic path gets a type of its own; a path
       with a specific type is denied with its type, which reaches further (<code>/etc/shadow</code> also denies
       <code>/etc/gshadow</code>). System directories are refused.</li>
+  <li>A deny path without <code>(/.*)?</code> is denied whether it turns out to be a file or a directory. For a
+      directory with everything in it, write <code>(/.*)?</code>.</li>
   <li>What depends on a denied file stops too: with <code>/etc/shadow</code> denied, the role cannot add accounts or set
       passwords (<code>useradd</code>, <code>passwd</code> write it).</li>
   <li>On a server with several full-root roles, each is denied the deny paths of all of them: the deny guard is one
@@ -710,7 +721,7 @@ don't make <code>--force</code> the default in a publishing script.</p>
       that make it. Denying the type covers every such file, wherever and whenever it is made, but also everything
       else with that type: <code>user_tmp_t</code> is every user's file in <code>/tmp</code>. Look the type up with
       <code>ls -Z</code> on a server first. Types the role's shell needs (<code>bin_t</code>, <code>etc_t</code>, ...)
-      are refused.</li>
+      are refused, and so are device types, such as <code>fixed_disk_device_t</code>.</li>
 </ul>
 <h2 id="other-rules">Other sudo rules of role members</h2>
 <p>Members of a role group often have sudo rules that selsudo did not write: your own files in
@@ -807,7 +818,7 @@ the shared login files, which are identical for all role files, every file is na
   <tr><td><code>ERROR</code></td><td>The role file is refused. Nothing usable is written, and what was published before
       stays as it was.</td></tr>
 </table>
-<p>The role files <code>db</code> and <code>shop</code> from chapter 7 give these lines with 0.11.0, on both
+<p>The role files <code>db</code> and <code>shop</code> from chapter 7 give these lines with 0.12.0, on both
 platforms:</p>
 <pre>$ selsudo generate db.yaml
 NOTE  postgresql_db_t: the role gets manage on every file with this type, wherever it is and also when it is created later (semanage fcontext -l shows where it is given today)
@@ -1009,7 +1020,7 @@ Defaults:%myapp-admins role=appadmin_r, type=appadmin_t
 Defaults:%myapp-logreaders role=applog_r, type=applog_t
 Cmnd_Alias SELSUDO_MYAPP_APPLOG = /usr/bin/less, /usr/bin/tail -n 200 /var/log/myapp/*
 %myapp-logreaders ALL=(root) ROLE=applog_r TYPE=applog_t SELSUDO_MYAPP_APPLOG</pre>
-<p>The file contents and sizes are those of version 0.11.0 for the role file of chapter 7. Every file has the group's
+<p>The file contents and sizes are those of version 0.12.0 for the role file of chapter 7. Every file has the group's
 <code>Defaults</code> line, which runs the members' other sudo rules in the role. <code>applog</code> has a
 <code>commands</code> list, so its file also has a <code>Cmnd_Alias</code> line. The file names have no dot, because sudo
 skips files with a dot in an included directory. The rules are
@@ -1027,7 +1038,7 @@ unconfined_u:object_r:selsudo_etc_myapp_secret_t:s0 /etc/myapp-secret
 <p><code>ls -Z</code> shows the label on disk; <code>matchpathcon</code> shows what the rules say it should be.
 When they differ, <code>restorecon -R &lt;path&gt;</code> fixes the disk.</p>
 <h2>The check file</h2>
-<p><code>/etc/selsudo/selsudo_myapp.json</code> holds the selsudo version, target, module, source file, the roles
+<p><code>/etc/selsudo/selsudo_myapp.json</code> (mode 0640, readable by root only) holds the selsudo version, target, module, source file, the roles
 (name, SELinux role, domain, user, group, <code>full_root</code>, <code>commands</code>, <code>connect</code>,
 <code>logs</code>, <code>types</code>, <code>policy</code> and the sudoers lines), the labels it expects, the paths to relabel and
 the forced exceptions. It is a copy of what <code>generate</code> wrote.</p>
@@ -1053,7 +1064,7 @@ OK    %ops-admins: every sudo rule of its members runs in ops_t
 OK    /etc/myapp: labeled selsudo_etc_myapp_t
 OK    /etc/shadow: labeled shadow_t
 OK    /usr/lib/systemd/system/myapp.service: does not exist yet</pre>
-<p>The three lines about sudo rules are new in 0.9.0 and shown as the code of 0.11.0 writes them. The role guard and
+<p>The three lines about sudo rules are new in 0.9.0 and shown as the code of 0.12.0 writes them. The role guard and
 the deny guard get no <code>OK</code> line of their own: <code>check</code> only reports them when they are missing.
 Nor does it report a role that uses <code>policy</code>; only <code>generate</code> warns about that.</p>
 <table>
@@ -1070,6 +1081,9 @@ Nor does it report a role that uses <code>policy</code>; only <code>generate</co
       --update-kernel=ALL --remove-args=...</code></td></tr>
   <tr><td>A selsudo domain in <code>semanage permissive -l</code></td><td>ERROR</td><td>That role (or, for
       <code>selsudo_login_t</code>, the login) is not confined: <code>semanage permissive -d &lt;domain&gt;</code></td></tr>
+  <tr><td><code>selsudo_login_sudo_t</code>, where members' <code>sudo</code> itself runs, is permissive</td>
+      <td>ERROR</td><td>The login guard does not hold, and members can get root outside their role:
+      <code>semanage permissive -d selsudo_login_sudo_t</code></td></tr>
   <tr><td>Login module without its guard</td><td>ERROR</td><td>Install <code>selsudo_login_guard</code> at once: root in the
       login domain is possible</td></tr>
   <tr><td>Role guard missing</td><td>ERROR</td><td>The roles can read every root-only <code>etc_t</code> file</td></tr>
@@ -1095,6 +1109,9 @@ Nor does it report a role that uses <code>policy</code>; only <code>generate</co
   <tr><td>A mapping to a selsudo user no role file asks for</td><td>WARN</td><td>A renamed group or removed role:
       <code>semanage login -d</code></td></tr>
   <tr><td>A member mapped individually, or in several role groups</td><td>WARN</td><td>One role group per person</td></tr>
+  <tr><td>A member who is also in another group with an SELinux mapping</td><td>WARN</td><td>Only one mapping counts at
+      login. If it is the other one, the role's sudo rule may give unrestricted root: take the person out of one of
+      the groups. With SSSD the member list may be incomplete</td></tr>
 </table>
 <p><code>check</code> looks at the top of each relabeled path, not at every file below it. A wrongly labeled file
 inside a role directory is not reported; the role is denied it until <code>restorecon -R</code> runs.</p>
@@ -1132,6 +1149,11 @@ module, contexts files and labels behind.</p>
 that version is installed on the first run, because its module name is new. For a new platform, build its image
 and add its output directory; the profile picks it from the <code>os.release.major</code> fact.</p>
 <p>Copy the new <code>check.py</code> to the servers as well; the Puppet module does not install it.</p>
+<div class="warn"><b>Upgrading to 0.12.0</b>Generate and deploy every full-root role again: before 0.12.0 a deny path
+that was a directory, but written without <code>(/.*)?</code>, was not denied. Copy the Puppet module too: it makes the
+check files readable by root only, so run <code>check</code> as root. A role file that uses one of the newly refused paths
+or types, for example <code>/etc/cloud</code> or a device type under <code>deny_types</code>, no longer builds as it is.
+Rewrite it. <code>--force</code> accepts the paths and types, but not a device type.</div>
 <div class="warn"><b>Upgrading from before 0.9.0</b>The members' other sudo rules start to work again, in the role: your
 own rules, rules from LDAP and rules of other groups. Review them before you deploy, <code>NOPASSWD</code> rules of
 full-root groups first (chapter 7, "Other sudo rules of role members"). Use the module and the output of the same
@@ -1184,6 +1206,9 @@ present with an absent login class.</div>
       <code>/etc/nsswitch.conf</code></td><td>Expected; run <code>ls -l</code> without sudo</td></tr>
   <tr><td><code>sudo systemctl status</code> shows no log lines</td><td>The role may not read the journal</td><td>Expected;
       grant the application's own log files, or <code>logs: [journal]</code> for <code>sudo journalctl</code></td></tr>
+  <tr><td><code>generate</code> or <code>lint</code>: <i>the character U+… is not allowed</i></td><td>A hidden
+      character in the role file, often from text copied from a web page or a word processor</td><td>Go to the line in
+      the message and type it again by hand</td></tr>
   <tr><td>A full-root role cannot add accounts</td><td><code>/etc/shadow</code> is in its deny list</td><td>Expected</td></tr>
   <tr><td>A service loses access after deployment</td><td>A relabeled path it reached through a generic type</td><td>Read the
       relabel notes; move the path or leave it out of the role</td></tr>
