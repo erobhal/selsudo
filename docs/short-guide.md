@@ -1,8 +1,6 @@
 # From sudo rules to confined roles: the short guide
 
-> **Draft.** Written from the [full guide](implementation-guide.md), where each part was tested in a lab on Rocky
-> Linux 9 and 10, and checked against selsudo v0.11.0. This shorter sequence has not yet been followed from start to
-> finish.
+Tested from start to finish on Rocky Linux 9 with selsudo v0.11.0.
 
 ## What this is about
 
