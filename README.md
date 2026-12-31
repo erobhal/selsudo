@@ -25,6 +25,9 @@ SELinux does the limiting. selsudo makes it practical to use:
   cover.
 - **A role is a short file:** which group, which files and services it manages, and what is always kept from
   it. selsudo writes the policy, the SELinux users and roles, the file labels and the sudo rules from it.
+- **Or the other way round:** give a group everything root may do, except the paths you list
+  ([full root with exceptions](#full-root-with-exceptions)). This stops mistakes and casual reading, not someone
+  determined to get around it.
 - **It refuses settings that would undo the limit,** such as a role that could change the files that decide
   its own rights, and it checks all role files together for conflicts.
 - **It closes known ways around a confined sudo role** that a hand-written setup tends to miss.
