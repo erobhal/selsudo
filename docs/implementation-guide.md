@@ -1303,8 +1303,9 @@ give more than they seem to:
 
 selsudo replaces such rules with roles. A role is a short file: which group, which files and services it
 manages, and what is always kept from it. selsudo writes an SELinux policy and a sudo rule from it, so that
-`sudo` runs the role's commands in an SELinux domain that may only touch what the role file names. A shell
-started from vim is then still in that domain.
+`sudo` runs the role's commands in an SELinux domain that may only touch what the role file names, apart from
+the [known gaps](../README.md#6-what-selsudo-does-not-protect-against). A shell started from vim is then still in
+that domain.
 
 **How it fits together.**
 
@@ -1608,8 +1609,10 @@ access, used a moment ago.
 
 It is meant to let them run nginx, edit its configuration and follow its logs. In practice `:!sh` in vim gives a
 root shell, and `*` in sudoers also matches `/`, so `tail -f /var/log/nginx/../../../etc/shadow` is allowed too.
-The role below gives the same commands, but they run in an SELinux domain that may only touch nginx's
-configuration, its logs and its service. A shell started from vim stays in that domain.
+The role below gives the same commands, but they run in an SELinux domain made for nginx's configuration, its logs
+and its service. A shell started from vim stays in that domain. Two things remain possible: the members can act
+through nginx, since they may change its configuration and reload it, and from a shell in vim they can enable or
+disable any service ([README section 6](../README.md#6-what-selsudo-does-not-protect-against)).
 
 **Do this.** On `admin01`, as yourself.
 
@@ -2005,7 +2008,8 @@ docker start prodlab-web01
    ```
 
 4. Log in as a member, `bob`, with a new login. A session that was open before the Puppet run still has the
-   old context: the mapping applies from the next login.
+   old context: the mapping applies from the next login. It is not confined, and with the role's sudo rule it can
+   give unrestricted root, so end the members' old sessions first (`sudo loginctl terminate-user bob`).
 
    ```bash
    ssh bob@web01

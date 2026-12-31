@@ -130,14 +130,15 @@ Members can then run any command as root, but still only within the role.</p>
   <tr><th style="width:24%">Kind</th><th style="width:38%">In the role file</th><th>What root may do</th></tr>
   <tr><td><b>Allow-list role</b> (the usual kind)</td><td><code>files:</code>, <code>services:</code>, <code>connect:</code>, <code>logs:</code>, <code>types:</code>,
       <code>policy:</code></td>
-      <td>Only what is listed. Everything else is denied.</td></tr>
+      <td>Only what is listed, apart from the known limits in chapter 16. Everything else is denied.</td></tr>
   <tr><td><b>Full-root role</b></td><td><code>full_root: true</code> and <code>deny:</code>,
       <code>deny_types:</code> or both</td>
       <td>Everything root may do, apart from the listed paths and types; and it may not switch SELinux off or load a
-      new policy. There are indirect ways to the denied files, for example a cron job or the raw disk.</td></tr>
+      new policy. There are indirect ways around both, for example a cron job or the raw disk (chapter 16).</td></tr>
 </table>
 <p>Use an allow-list role when you know what the job is, such as looking after one application. A full-root role
-is for people who need root anyway, when you still want to keep a few very sensitive files away from them.</p>
+is for people who need root anyway, when you still want to keep a few very sensitive files away from them. It
+prevents mistakes and casual reading, not a determined member.</p>
 <h2>What does not change</h2>
 <ul>
   <li>sudo itself, PAM, SSH and your directory (LDAP, IdM, AD through SSSD, or local groups) stay as they are. The
@@ -919,7 +920,9 @@ that already have the role, so run <code>systemctl daemon-reload</code> there on
   <li>List the sudo rules the members already have (<code>sudo -l -U &lt;account&gt;</code> as root). They will run in
       the role from now on (chapter 7, "Other sudo rules of role members").</li>
   <li>Deploy to one test server and run <code>check</code>.</li>
-  <li>Members log out and in once: sessions opened before the mapping stay unconfined until they end.</li>
+  <li>End the members' sessions, <code>tmux</code> and <code>screen</code> included (<code>loginctl terminate-user
+      &lt;account&gt;</code>), and let them log in again. A session opened before the mapping is not confined, and with
+      the new sudo rule it can give unrestricted root. The same goes for someone you add to the group later.</li>
   <li>As a member: <code>id -Z</code>, <code>sudo id -Z</code>, something the role needs, something it must not do.</li>
   <li>Watch the audit log for denials during the first days, and extend the role file where the job needs it.</li>
 </ol>
@@ -1203,11 +1206,25 @@ completely. Even so, none of the known limits gives a member more than plain sud
       <code>etc_t</code> files is denied whatever an interface allows: the role guard sees to that.</li>
   <li>Every sudo rule of a member runs in the role, also rules selsudo did not write, unless the rule names a role of
       its own.</li>
-  <li>Full-root roles cannot reach their deny paths, relabel them, switch SELinux off or load a policy.</li>
+  <li>Full-root roles cannot open or relabel their deny paths directly, run <code>setenforce</code> or load a policy.
+      There are indirect ways around this (below).</li>
   <li>The Puppet module never leaves a <code>ROLE=</code> rule without its mapping, in either direction.</li>
 </ul>
 <h2>Known limits</h2>
-<p>Three of them come with the keys in chapter 7:</p>
+<p>These matter most when you decide who gets which role:</p>
+<ul>
+  <li><b>Old sessions.</b> A session that a member opened before the group was mapped, or before they were added to it,
+      is not confined, and with the role's sudo rule it can give unrestricted root. End such sessions.</li>
+  <li><b>Files of type <code>usr_t</code>.</b> Every role that can run a program that reads files can read them, also those only
+      root may read: applications' files below <code>/opt</code>, and Puppet's cached catalog, which can hold
+      passwords.</li>
+  <li><b>Configuration plus restart.</b> A role that may change a service's configuration or code and restart or reload the
+      service can act through it, with the service's rights instead of the role's.</li>
+  <li><b>Services at boot.</b> A role with <code>services</code> and a program that can start a shell (<code>vim</code>,
+      <code>less</code>) can enable or disable any installed service.</li>
+  <li><b>Full-root roles</b> can get around their deny list if they set out to. It is a weak limit.</li>
+</ul>
+<p>Three more come with the keys in chapter 7:</p>
 <ul>
   <li><code>connect: [postgresql]</code> together with <code>sudo -u postgres</code> makes the member the database's
       superuser, who can run commands in the database server's domain (<code>COPY … TO PROGRAM</code>). Give members a

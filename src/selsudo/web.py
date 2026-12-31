@@ -124,7 +124,9 @@ def help_page(group_hint: str = GROUP_HINT) -> str:
     return (
         '<div class="help"><h2>How to write a role file</h2>'
         "<h3>Only what is listed: files and services</h3>"
-        "<p>The role gets these paths and services and nothing else. access is <code>read</code>, "
+        "<p>The role gets these paths and services, and little else (README section 6 lists the gaps). "
+        "A role that may change a service's configuration and restart it can also act through that service. "
+        "<code>access</code> is <code>read</code>, "
         "<code>append</code> or <code>manage</code>; allow takes <code>start</code>, <code>stop</code>, "
         "<code>reload</code>, <code>status</code>, <code>enable</code>, <code>disable</code>.</p>"
         "<p><code>commands</code> lists the programs members may run through sudo, with fixed arguments if "
@@ -133,7 +135,8 @@ def help_page(group_hint: str = GROUP_HINT) -> str:
         "which spares members a misleading Permission denied. Without "
         "<code>commands</code> sudo allows every command, only SELinux limits the role, the build warns, and "
         "a role with services can then enable or disable any service on the server. Programs that can start "
-        "a shell (<code>vi</code>, <code>less</code>) give one, but still inside the role.</p>"
+        "a shell (<code>vi</code>, <code>less</code>) give one, still inside the role, but from it a role with "
+        "services can enable or disable any service too.</p>"
         "<p><code>connect</code> lets the role use a service as a client, by name: today "
         "<code>postgresql</code> (its socket, never the database's files).</p>"
         "<p><code>logs</code> lets the role read logs, by name: today <code>journal</code>, which adds "

@@ -2,7 +2,11 @@
 #
 # Replaces a sudo rule such as
 #   %webadmins ALL=(root) /usr/bin/systemctl * nginx, /usr/bin/vim /etc/nginx/*
-# where ":!sh" in vim starts an unrestricted root shell. In the role that shell may still only touch nginx.
+# where ":!sh" in vim starts an unrestricted root shell. In the role that shell has the role's limits: it cannot
+# read /etc/shadow, for example.
+#
+# Two things the role can still do (README section 6): act through nginx, since it may change the configuration
+# and reload it, and enable or disable any service from a shell in vim. Without vim the second one goes away.
 #
 # Adapt: the group, the unit and the paths. For Apache: httpd.service, /etc/httpd and /var/log/httpd.
 name: web

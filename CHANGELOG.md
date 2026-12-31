@@ -2,6 +2,16 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Documentation: the known gaps are described more plainly in README section 6, `docs/DESIGN.md` section 7, the
+  manual (chapter 16), the implementation guide, `examples/web.yaml` and the help page of `selsudo web`. New or
+  clearer: sessions opened before a member was mapped, root-only files of type `usr_t`, roles that can both
+  configure and restart a service, `systemctl enable` from a shell, and how weak a limit full root with
+  exceptions is. No change in what selsudo generates.
+
 ## [0.11.0] - 2026-12-17
 
 ### Added
