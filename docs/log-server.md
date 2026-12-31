@@ -120,7 +120,7 @@ If Puppet manages the log server too, put the same files there instead.
 
 ## 2. The systems that send
 
-Start a [change in Puppet](short-guide.md#how-to-make-a-change-in-puppet) (part A).
+In your Puppet code:
 
 1. Create `modules/profile/templates/rsyslog-forward.conf.epp`:
 
@@ -187,8 +187,7 @@ Start a [change in Puppet](short-guide.md#how-to-make-a-change-in-puppet) (part 
 3. If the certificate comes from a CA of your own, the systems must trust it: the CA's certificate in
    `/etc/pki/ca-trust/source/anchors/`, and then `update-ca-trust`.
 
-4. Add `include profile::logging` to the systems that should send, and finish with parts B and C, one system
-   first. Do not include it on the log server itself.
+4. Include `profile::logging` on the systems that should send, one system first. Do not include it on the log server itself.
 
 ## 3. Check it
 

@@ -56,62 +56,23 @@ words in capitals, such as `HOST` and `USER`, with your own names.
 be adapted to it. That is a small job for RHEL and AlmaLinux, and a large one for Debian and Ubuntu.
 [Adding another operating system](../README.md#adding-another-operating-system) says what to change and how to test it.
 
-## How to make a change in Puppet
-
-You do this up to five times in the guide. Every time it is the same three parts.
-
-**A. Start.** On your own computer, in your copy of the Puppet code:
-
-```bash
-cd ~/control-repo
-git switch production
-git pull
-git switch -c my_change
-```
-
-Use a new name instead of `my_change` each time, with only small letters, digits and `_`.
-
-Now make the change that the step describes. The guide keeps your own modules in `modules/` and the settings of each
-system in `hiera/nodes/`. Change the paths if yours are different. If a file already exists, add to it instead of
-pasting over it.
-
-**B. Try it.** Save the change and send it to the Puppet server:
-
-```bash
-git add -A
-git commit -m "Describe the change"
-git push -u origin my_change
-```
-
-Then on the system. This only shows what would happen:
-
-```bash
-sudo /opt/puppetlabs/bin/puppet agent -t --noop --environment my_change
-```
-
-If it says that the environment was not found, wait a few minutes and try again. If there are no red lines, go on.
-
-**C. Do it.** Merge the branch into `production` the way you normally do. Wait a few minutes, and then on the system:
-
-```bash
-sudo /opt/puppetlabs/bin/puppet agent -t
-```
+The guide keeps your own Puppet modules in `modules/` and the settings of each system in `hiera/nodes/`. Change the paths
+if yours are different. Make and roll out the changes the way you normally do.
 
 ## Step 1: Log everything that is done as root
 
-Start a change in Puppet (part A). Paste this, which creates two files:
+Add two files to your Puppet code. The first is `modules/profile/files/audit/50-privileged-commands.rules`:
 
-```bash
-mkdir -p modules/profile/files/audit
-
-cat > modules/profile/files/audit/50-privileged-commands.rules <<'EOF'
+```text
 ## Every program started as root on behalf of a person who logged in.
 ## auid>=1000: people, not system services. auid!=unset: skip processes started at boot.
 -a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k privileged-cmd
 -a always,exit -F arch=b32 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k privileged-cmd
-EOF
+```
 
-cat > modules/profile/manifests/audit.pp <<'EOF'
+The second is `modules/profile/manifests/audit.pp`:
+
+```puppet
 # @summary Audit rules: record every program that runs as root on behalf of a person.
 class profile::audit {
   file { '/etc/audit/rules.d/50-privileged-commands.rules':
@@ -129,17 +90,9 @@ class profile::audit {
     refreshonly => true,
   }
 }
-EOF
 ```
 
-Then open the class that your system gets, here `modules/profile/manifests/base.pp`, and add this line inside it. Other
-systems that use the same class get the change too. To start with one system, use a class that only it has.
-
-```puppet
-  include profile::audit
-```
-
-Finish with parts B and C.
+Then include `profile::audit` on the system, and let Puppet run.
 
 **Check it.** Ask someone in the group to log in to the system and run:
 
@@ -162,10 +115,9 @@ On the system, type `getenforce`. If it says `Enforcing`, go to step 3.
 
 ### 2.1 Let it watch, without stopping anything
 
-Start a change in Puppet (part A), and paste this:
+Add `modules/profile/manifests/selinux.pp` to your Puppet code:
 
-```bash
-cat > modules/profile/manifests/selinux.pp <<'EOF'
+```puppet
 # @summary SELinux mode, per system from Hiera (selinux::mode).
 class profile::selinux {
   include selinux
@@ -179,27 +131,15 @@ class profile::selinux {
     }
   }
 }
-EOF
-
-echo 'selinux::mode: permissive' >> hiera/nodes/HOST.yaml
 ```
 
-The last line adds to the system's own settings file in Hiera. That file must already exist, often with the full name of
-the system. If it already has a line with `selinux::mode`, change that line instead.
+Include `profile::selinux` on the system, and set the mode in its Hiera file, `hiera/nodes/HOST.yaml`:
 
-In `base.pp`, add one more line, below the one from step 1:
-
-```puppet
-  include profile::selinux
+```yaml
+selinux::mode: permissive
 ```
 
-Finish with parts B and C.
-
-Now take a snapshot of the system, and restart it:
-
-```bash
-sudo systemctl reboot
-```
+Let Puppet run. Then take a snapshot of the system, and restart it.
 
 This start takes longer than usual, on a large system up to an hour. The system restarts once more by itself. When it is
 back, `getenforce` says `Permissive`.
@@ -222,13 +162,11 @@ sudo ausearch -m AVC,USER_AVC -ts week-ago | audit2why
 
 Log in to the system, type `sudo -i`, and leave that window open. It is your way back.
 
-Start a change in Puppet (part A):
+Change the mode in Hiera, and let Puppet run:
 
-```bash
-sed -i 's/^selinux::mode:.*/selinux::mode: enforcing/' hiera/nodes/HOST.yaml
+```yaml
+selinux::mode: enforcing
 ```
-
-Finish with parts B and C.
 
 **Check it.** `getenforce` says `Enforcing`, the website works, and you can log in to the system in a new window.
 
@@ -257,27 +195,13 @@ cd ~/selsudo
 sudo docker build --build-arg EL=9 -t selsudo-build-el9 - < build/Dockerfile
 ```
 
-Create an empty git repository called `selsudo-roles` on your git server. Then, with its address:
-
-```bash
-git clone git@git.example.com:infra/selsudo-roles.git ~/selsudo-roles
-cd ~/selsudo-roles
-mkdir roles
-echo 'tmp/' > .gitignore
-git add .gitignore
-git commit -m "Start the role repository"
-git branch -M main
-git push -u origin main
-```
+Make a git repository for your roles, with a directory called `roles`. The guide has it in `~/selsudo-roles`.
 
 ### 3.2 Write the file
 
-```bash
-cd ~/selsudo-roles
-git switch main
-git pull
-git switch -c webadmins
-cat > roles/web.yaml <<'EOF'
+Create `~/selsudo-roles/roles/web.yaml`:
+
+```yaml
 name: web
 roles:
   webadmin:
@@ -291,7 +215,6 @@ roles:
     commands:
       - /usr/bin/vim /etc/nginx/*
       - /usr/bin/tail -f /var/log/nginx/*
-EOF
 ```
 
 | Part | What it says |
@@ -320,34 +243,20 @@ tools/remote.sh el9 \
 You should see some lines with `NOTE` and then `wrote out/el9`. `NOTE` is only information. If you see `WARNING` or
 `ERROR`, stop and read what it says.
 
-Save the result, and let a colleague review it:
-
-```bash
-rm -rf ~/selsudo-roles/out
-cp -r out ~/selsudo-roles/out
-cd ~/selsudo-roles
-git add -A
-git commit -m "webadmins: nginx role"
-git push -u origin webadmins
-```
-
-The colleague reads `roles/web.yaml` and answers one question: is this what the group should be able to do? If yes, merge
-the branch into `main`.
+Commit the role file, and let a colleague review it. They answer one question: is this what the group should be able to
+do? The built files are committed with your Puppet code in step 4.
 
 ## Step 4: Put the role on the system
 
-Start a change in Puppet (part A).
+**Only the first time**, add selsudo to your Puppet code:
 
-**Only the first time**, paste this. It adds selsudo to your Puppet code:
+- Copy the directory `~/selsudo/puppet/selsudo` to `modules/selsudo`.
+- If you use r10k and `modules/` is also where it puts the modules from the `Puppetfile`, add
+  `mod 'selsudo', :local => true` to the `Puppetfile`, or r10k removes the module.
+- Add `modules/profile/files/selsudo/** -text` to `.gitattributes`, so that git never changes the built files.
+- Add `modules/profile/manifests/selsudo.pp`:
 
-```bash
-git clone --depth 1 --branch v0.11.0 https://github.com/erobhal/selsudo.git /tmp/selsudo
-cp -r /tmp/selsudo/puppet/selsudo modules/selsudo
-rm -rf /tmp/selsudo
-echo "mod 'selsudo', :local => true" >> Puppetfile
-echo 'modules/profile/files/selsudo/** -text' >> .gitattributes
-
-cat > modules/profile/manifests/selsudo.pp <<'EOF'
+```puppet
 # @summary The selsudo roles of this system, chosen in Hiera (profile::selsudo::roles).
 #
 # @param roles
@@ -375,39 +284,25 @@ class profile::selsudo (
     }
   }
 }
-EOF
 ```
 
-And in `base.pp`, one more line, below the others:
+Include `profile::selsudo` on the system.
 
-```puppet
-  include profile::selsudo
-```
+**Every time**, copy everything in `~/selsudo/out/` to `modules/profile/files/selsudo/`, and replace what was there. Then
+give the role to the system in `hiera/nodes/HOST.yaml`:
 
-**Copy the role** that you built, and give it to the system:
-
-```bash
-git clone --depth 1 --branch main git@git.example.com:infra/selsudo-roles.git /tmp/selsudo-roles
-rm -rf modules/profile/files/selsudo
-mkdir -p modules/profile/files/selsudo
-cp -r /tmp/selsudo-roles/out/* modules/profile/files/selsudo/
-rm -rf /tmp/selsudo-roles
-
-cat >> hiera/nodes/HOST.yaml <<'EOF'
+```yaml
 profile::selsudo::roles:
   web: present
-EOF
 ```
 
-If the file already has `profile::selsudo::roles:`, only add the line `web: present` below it.
-
-Before you finish the change:
+Before you roll it out:
 
 1. Take a snapshot of the system.
 2. Log in to the system, type `sudo -i`, and leave that window open.
 3. Ask the web administrators to log out of the system.
 
-Finish with parts B and C. Part C takes about a minute the first time.
+Then let Puppet run. It takes about a minute the first time.
 
 **Then log out everyone in the group who is still logged in.** The role only works from the next login, and an old login
 could use the new rule to get full root:
@@ -417,8 +312,8 @@ loginctl list-users
 sudo loginctl terminate-user USER
 ```
 
-**If something goes wrong**, change `present` to `absent` in the Hiera file and make that change in Puppet. The old sudo
-rule is still there.
+**If something goes wrong**, change `present` to `absent` in the Hiera file and let Puppet run. The old sudo rule is
+still there.
 
 ## Step 5: Test it
 
@@ -452,9 +347,7 @@ Good to know for the group:
 
 ## Step 6: Remove the old rule
 
-Let the web administrators work for a few days. Then remove the old sudo rule with a change in
-Puppet. If the rule is a `file` in Puppet, set `ensure => absent`. If you only delete the code, the rule stays on the
-system.
+Let the web administrators work for a few days. Then remove the old sudo rule.
 
 **Check it.** On the system, with the name of someone in the group:
 
