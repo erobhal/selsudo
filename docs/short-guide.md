@@ -341,8 +341,8 @@ Start with one group on one server.
 > server. Keep at least one administrator with full root outside every role group, and check who is in the group:
 > `getent group webadmins`.
 >
-> **Way back:** set the role to `absent` in Hiera and run Puppet ([Take a role away](#afterwards)), and let the members
-> log in again. The old sudo rule is still there until 3.7, so the group can go on working as before. After 3.7, put the
+> **Way back:** set the role to `absent` in Hiera and run Puppet, and let the members log in
+> again. The old sudo rule is still there until 3.7, so the group can go on working as before. After 3.7, put the
 > old rule back too.
 
 ### 3.1 Prepare the administration host
@@ -597,6 +597,10 @@ The first has bob's name and `success=no`, and the second says what SELinux deni
 Some things look different in the role, and are normal: vim starts without the system settings and remembers no history,
 and `systemctl status` shows no log lines.
 
+To start, stop or reload nginx, members type `sudo systemctl --no-ask-password restart nginx`. Without the option it
+works too, but prints an error. Any other option, such as `--no-pager`, is refused, because sudo allows only the
+commands in the role.
+
 Then let selsudo check the server. It only reads:
 
 ```bash
@@ -619,41 +623,6 @@ sudo -l -U bob                        # only the rule with ROLE=webadmin_r is le
 
 Any rule you leave for the group also runs inside the role.
 
-## Afterwards
-
-**The next role, or a changed one.** On `admin01`, start from the approved version, on a new branch:
-
-```bash
-cd ~/selsudo-roles
-git switch main
-git pull
-git switch -c BRANCH
-```
-
-For a new role, copy an example as in 3.2. For a changed one, edit the file you have. Then follow 3.3, 3.4, item 2 in
-3.5, and 3.6. A new role on a server also needs its line in Hiera.
-
-**Take a role away.** Set it to `absent` in Hiera and roll out. Delete the line only when every server has run
-Puppet, and let the members log in again. If you delete the line first, parts of the role stay on the server. When the role is gone, its members' sudo
-rules are ordinary sudo rules again.
-
-**Remove someone from a role group.** With LDAP and SSSD, the server may remember the old membership for up to 90
-minutes. `sudo sss_cache -E` on the server clears it.
-
-**Update.** When the servers get a new SELinux policy, build the images again with `--pull --no-cache` and generate
-the roles again, on a branch and with a review as before. For a new selsudo version, first fetch it on `admin01`, then
-generate the roles. In the control repository, run `rm -rf modules/selsudo` and copy the module again as in item 1 of 3.5,
-without the two `echo` lines, together with the new files:
-
-```bash
-cd ~/selsudo
-git fetch --tags
-git checkout NEW_VERSION
-```
-
-**Keep checking.** Run `check.py` as root now and then. It ends with exit code 1 if it finds an `ERROR`, so your
-monitoring can run it. In that case, let Puppet install the file on the servers, and replace it when you update selsudo.
-
 ## Read more
 
 | | |
@@ -662,4 +631,4 @@ monitoring can run it. In that case, let Puppet install the file on the servers,
 | [Setting up a log server](log-server.md) | Both ends, with rsyslog and TLS |
 | [README](../README.md) | Every key in the role file, and the known gaps |
 | [Full implementation guide](implementation-guide.md) | Every step with its reason, real output and troubleshooting |
-| [Administrator manual](manual/admin-manual.html) | How each part works and how to check it. Open it in a browser from your clone |
+| [Administrator manual](manual/admin-manual.html) | How each part works, and the daily running: update, change and remove roles. Open it in a browser from your clone |
