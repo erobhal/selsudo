@@ -44,9 +44,10 @@ SSH could be mapped like a person, but that has not been tested.
 
 ## Introducing it
 
-SELinux is often turned off, so the [implementation guide](docs/implementation-guide.md) starts before
-selsudo: central logging of administrator activity, then SELinux in a mode that only reports what it would
-block, then the roles. Each step is useful on its own.
+SELinux is often turned off, so the [short guide](docs/short-guide.md) starts before selsudo: central logging of
+administrator activity, then SELinux in a mode that only reports what it would block, then the roles. Each stage
+is useful on its own. The [full implementation guide](docs/implementation-guide.md) has the reasons, real output and
+troubleshooting for every step.
 
 selsudo is free software (MIT license), tested in a lab on Rocky Linux 9 and 10, not yet in production.
 
