@@ -60,6 +60,10 @@ SENSITIVE_TYPES = frozenset([
     "systemd_passwd_var_run_t", "puppet_etc_t", "NetworkManager_etc_t", "NetworkManager_etc_rw_t",
     "tuned_etc_t", "tuned_rw_etc_t", "exports_t", "etc_aliases_t", "bootloader_etc_t", "sudo_db_t",
     "rpm_var_lib_t", "krb5_conf_t", "sssd_conf_t", "virt_etc_t", "container_config_t",
+    # system_conf_t: package sources (yum.repos.d) and sysctl.conf.
+    "system_conf_t", "syslog_conf_t", "dhcp_etc_t", "pppd_etc_t", "pppd_etc_rw_t", "kdump_etc_t", "dbusd_etc_t",
+    "rpm_var_cache_t", "puppet_var_lib_t", "cloud_var_lib_t", "policykit_var_lib_t", "virt_var_lib_t",
+    "container_var_lib_t",
 ])
 _SENSITIVE_TYPE = re.compile(r".*(cert|_key|_keytab|_exec|_home|_home_dir|_secret)_t")
 
@@ -110,7 +114,7 @@ FORBIDDEN_ROLES = ("unconfined_r", "sysadm_r", "secadm_r", "auditadm_r", "staff_
 class Lookup(Protocol):
     def type_of(self, path: str, is_dir: bool) -> str: ...
     def specific_below(self, base: str) -> list[str]: ...
-    def exists(self, kind: str, name: str) -> bool: ...     # kind: type | role | user | file_type | interface
+    def exists(self, kind: str, name: str) -> bool: ...     # kind: type | role | user | file_type | device | interface
 
 
 # An interface definition in selinux-policy-devel's include files, for policy: in a role file.
@@ -133,7 +137,9 @@ class SystemLookup:
         self._names = {"type": {str(t) for t in pol.types()}, "role": {str(r) for r in pol.roles()},
                        "user": {str(u) for u in pol.users()},
                        "file_type": {str(t) for t in pol.types()
-                                     if "file_type" in {str(a) for a in t.attributes()}}}
+                                     if "file_type" in {str(a) for a in t.attributes()}},
+                       "device": {str(t) for t in pol.types()
+                                  if "device_node" in {str(a) for a in t.attributes()}}}
         with open(self.FILE_CONTEXTS, encoding="utf-8", errors="replace") as f:
             self._fc = [ln.split()[0] for ln in f if ln.strip() and not ln.startswith("#")]
         self._interfaces: set[str] | None = None     # read on first use: only policy: needs them
@@ -233,6 +239,8 @@ class _Planner:
         self.unguarded: set[str] = set()        # roles left out of the role guard (they read etc_t)
         self.denied: set[str] = set()           # types full-root roles may not touch (deny guard)
         self.deny_only: set[str] = set()        # paths with a kept type, so far only in deny lists
+        # Denied paths of all roles: labeled whether they are a file or a directory on the server.
+        self.deny_paths = {fa.base for r in cfg.roles for fa in r.deny}
         self.new_units: set[str] = set()        # units that get a type declared here
 
     def declare(self, name: str, origin: str, where: str) -> bool:
@@ -293,7 +301,7 @@ class _Planner:
             return None
         self.decls += [f"# {ft.fc_regex} (previously {current})", f"type {ft.name};",
                        f"{_attr_macro(fa.base)}({ft.name})", ""]
-        self.fc.append(f"{ft.fc_regex}\t{'' if ft.is_tree else '-- '}"
+        self.fc.append(f"{ft.fc_regex}\t{'' if ft.is_tree or fa.base in self.deny_paths else '-- '}"
                        f"gen_context(system_u:object_r:{ft.name},s0)")
         self.relabel.append(fa.base)
         self.notes.append(f"{fa.base}: relabeled from {current} to {ft.name}. Services that reach these "
@@ -354,6 +362,10 @@ class _Planner:
         for i, t in enumerate(role.deny_types):
             if not self.lookup.exists("type", t):
                 self.errors.append(f"roles/{role.name}/deny_types/{i}: no type {t} in the target policy")
+                continue
+            if self.lookup.exists("device", t):
+                self.errors.append(f"roles/{role.name}/deny_types/{i}: {t} is a device type, and selsudo cannot "
+                                   "deny devices: only files, directories and links (README section 6)")
                 continue
             self.required.add(t)
             self.denied.add(t)

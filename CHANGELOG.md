@@ -4,8 +4,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- `generate`, `lint` and `selsudo web` refuse role files with characters that can hide text from a reviewer: control
+  characters, line breaks other than LF and CRLF, and invisible or reordering characters.
+- More paths and types that lead to root outside the role are refused without `--force`, among them
+  `/etc/authselect`, `/etc/cloud` and the type of the package sources (`system_conf_t`). A role file that uses one
+  of them no longer builds as it is.
+- A path under `deny` is denied whether it is a file or a directory. A directory written without `(/.*)?` was
+  not denied before, although `generate` said so. Rebuild and publish full-root roles to get this.
+- Device types are refused under `deny_types`. They were accepted but never denied.
+- `role_guard` and `deny_guard` are reserved names for role files, like `login_guard`.
+- `check` reports a permissive `selsudo_login_sudo_t` (ERROR), and members of a role group who are also in another
+  group with an SELinux mapping (WARN).
+- The Puppet module makes the check files in `/etc/selsudo` readable by root only (0640). Run `check` as root.
+
 ### Changed
 
+- Documentation: the example for `selsudo web` listens on `127.0.0.1` with a sign-in, and says what a proxy in front of
+  it must do and that git does not show who used the page.
 - Documentation: the known gaps are described more plainly in README section 6, `docs/DESIGN.md` section 7, the
   manual (chapter 16), the implementation guide, `examples/web.yaml` and the help page of `selsudo web`. New or
   clearer: sessions opened before a member was mapped, root-only files of type `usr_t`, roles that can both

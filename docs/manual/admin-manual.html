@@ -939,7 +939,7 @@ output directory:</p>
 # install -m 0644 contexts/users/* /etc/selinux/targeted/contexts/users/
 # semanage import -f semanage/selsudo_myapp.logins
 # visudo -cf sudoers/selsudo_myapp &amp;&amp; install -m 0440 sudoers/selsudo_myapp /etc/sudoers.d/selsudo_myapp
-# install -d /etc/selsudo &amp;&amp; install -m 0644 check/selsudo_myapp.json /etc/selsudo/</pre>
+# install -d /etc/selsudo &amp;&amp; install -m 0640 check/selsudo_myapp.json /etc/selsudo/</pre>
 <p><code>semodule -i</code> with all five files is one transaction. <code>restorecon -i</code> skips paths that do
 not exist yet. <code>semanage import</code> adds and fails on existing mappings: use <code>semanage login -m</code>
 for changes. Remove in the reverse order: the sudoers file first, then <code>semanage login -d</code>, then
@@ -1256,11 +1256,13 @@ pushes to that branch. It pushes nowhere else and never builds or publishes: rev
 <code>--force</code> decided there. Protect the base branch so that a merge needs approval; that review is the
 only check on a proposed role before it reaches the servers.</p>
 <pre>selsudo web --git /var/lib/selsudo-web/control --roles site-modules/profile/selsudo-roles \
-    --branch selsudo-web --base main --login off --bind 0.0.0.0 --cert web.crt --key web.key</pre>
+    --branch selsudo-web --base main --password-file web.password --cert web.crt --key web.key</pre>
 <p><code>--login off</code> asks nobody to sign in (the page says so); anyone who reaches the port can propose role
 files. It listens on <code>127.0.0.1</code> unless <code>--bind</code> says otherwise. <code>--login basic</code> takes one
-account, <code>--user</code> (default <code>admin</code>), with its password from <code>--password-file</code>; for real
-accounts put a proxy with your own sign-in in front. The port is 8443 unless <code>--port</code> says otherwise.</p>
+account, <code>--user</code> (default <code>admin</code>), with its password from <code>--password-file</code>. The port is
+8443 unless <code>--port</code> says otherwise. Keep it on <code>127.0.0.1</code>; for use over the network, put a proxy with
+your own sign-in and limits on connections and sign-in attempts in front. Git does not show who used the page, only the
+proxy's log can: where each change must be traced to a person, edit the role files in git instead.</p>
 <h2>Starting it</h2>
 <p>The demo is made with Docker Compose (<code>demo/compose.yaml</code>, project <code>selsudo-web</code>), run from a
 workstation with <code>demo/compose.sh</code>. It needs the build images and test VM images named in

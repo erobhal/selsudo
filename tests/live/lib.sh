@@ -72,6 +72,6 @@ install_selsudo() {  # the way Puppet should (README section 4), from the output
         sudo install -m 0440 /tmp/selsudo-sudoers /etc/sudoers.d/selsudo
         sudo systemctl daemon-reload
         sudo mkdir -p /etc/selsudo
-        sudo install -m 0644 "check/$module.json" /etc/selsudo/
+        sudo install -m 0640 "check/$module.json" /etc/selsudo/
     )
 }

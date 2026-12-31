@@ -313,3 +313,26 @@ def test_generated_defaults_line_satisfies_check():
     text = r.sudoers("selsudo_myapp")
     out = levels(healthy(sudoers_defaults=sudoers_defaults_lines("f", text)))
     assert out == []
+
+
+def test_permissive_sudo_domain_is_an_error():
+    out = levels(healthy(permissive={"selsudo_login_sudo_t"}))
+    assert [lv for lv, _ in out] == ["ERROR"] and "selsudo_login_sudo_t is a permissive domain" in out[0][1]
+
+
+def test_member_who_is_also_in_another_mapped_group():
+    # Only one group mapping counts at login. If it is the other one, the member is not confined.
+    f = healthy(members={"myapp-admins": {"alice", "bob"}, "itstaff": {"alice", "carol"}})
+    f.logins["%itstaff"] = "staff_u"
+    out = levels(f)
+    assert len(out) == 1 and out[0][0] == "WARN"
+    assert "alice is in myapp-admins and also in itstaff, which is mapped to staff_u" in out[0][1]
+
+
+def test_gather_reads_the_members_of_every_mapped_group(monkeypatch):
+    out = {"login": "%myapp-admins appadmin_u s0 *\n%itstaff staff_u s0 *\nroot unconfined_u s0 *\n"}
+    monkeypatch.setattr(check_module, "_run", lambda cmd: out.get(cmd[1], ""))
+    monkeypatch.setattr(check_module, "_members", lambda group: {f"member-of-{group}"})
+    monkeypatch.setattr(check_module, "sudoers_files", list)
+    f = check_module.gather([dict(CFG, labels=[])])
+    assert f.members == {"myapp-admins": {"member-of-myapp-admins"}, "itstaff": {"member-of-itstaff"}}

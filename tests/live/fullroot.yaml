@@ -8,6 +8,7 @@ roles:
     deny:
       - /etc/shadow
       - /etc/opssecret(/.*)?
+      - /etc/opsplain        # a directory on the server, written without (/.*)?
     # A type, not a path: also files created after the install (Kerberos caches in /tmp, for example).
     deny_types:
       - user_tmp_t
