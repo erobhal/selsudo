@@ -89,8 +89,10 @@ before "group mapping before its sudoers rule" 'Selinux_login\[%myapp-logreaders
     'File\[/etc/selsudo/sudoers.d/selsudo_myapp_applog_myapp_logreaders\]'
 equals "the 0.2.0 fragment is gone" no "$(sudo test -e /etc/sudoers.d/selsudo_myapp && echo yes || echo no)"
 equals "one rule per group, built from the check file" \
-    "%myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL" \
+    "Defaults:%myapp-admins role=appadmin_r, type=appadmin_t
+%myapp-admins ALL=(root) ROLE=appadmin_r TYPE=appadmin_t ALL" \
     "$(sudo grep -v '^#' /etc/selsudo/sudoers.d/selsudo_myapp_appadmin_myapp_admins)"
+equals "the check file is readable by root only" "640 root root" "$(sudo stat -c '%a %U %G' /etc/selsudo/selsudo_myapp.json)"
 equals "SELinux still enforcing" Enforcing "$(getenforce)"
 equals "selsudo_login installed" yes "$(installed selsudo_login)"
 equals "selsudo_login_guard installed" yes "$(installed selsudo_login_guard)"
