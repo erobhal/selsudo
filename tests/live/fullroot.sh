@@ -14,6 +14,8 @@ set -e
 sudo mkdir -p /etc/opssecret
 echo key | sudo tee /etc/opssecret/key >/dev/null
 sudo chmod 600 /etc/opssecret/key
+sudo mkdir -p /etc/opsplain
+echo key | sudo tee /etc/opsplain/key >/dev/null
 echo secret | sudo tee /etc/otherapp.conf >/dev/null
 sudo chmod 600 /etc/otherapp.conf
 sudo restorecon /etc/otherapp.conf
@@ -54,6 +56,9 @@ check deny "frank: add an account (useradd writes /etc/shadow)" frank 'sudo user
 check deny "frank: read /etc/opssecret/key"                frank 'sudo cat /etc/opssecret/key'
 check deny "frank: list /etc/opssecret"                    frank 'sudo ls /etc/opssecret'
 check deny "frank: create in /etc/opssecret"               frank 'sudo touch /etc/opssecret/new'
+equals "/etc/opsplain, a directory denied without (/.*)?, is labeled" "selsudo_etc_opsplain_t" "$(stat -c %C /etc/opsplain | cut -d: -f3)"
+check deny "frank: read /etc/opsplain/key"                 frank 'sudo cat /etc/opsplain/key'
+check deny "frank: list /etc/opsplain"                     frank 'sudo ls /etc/opsplain'
 check deny "frank: relabel /etc/opssecret/key (chcon)"     frank 'sudo chcon -t etc_t /etc/opssecret/key'
 check deny "frank: setenforce 0"                           frank 'sudo setenforce 0'
 check deny "frank: remove the deny guard (semodule)"       frank 'sudo semodule -r selsudo_deny_guard'
@@ -82,6 +87,16 @@ echo "--- check"
 out=$(sudo python3 /tmp/selsudo-check.py 2>&1); rc=$?
 echo "$out" | grep -v '^OK'
 equals "check finds nothing wrong" 0 "$rc"
+sudo semanage permissive -a selsudo_login_sudo_t
+out=$(sudo python3 /tmp/selsudo-check.py 2>&1)
+equals "check reports the permissive sudo domain" 1 "$(echo "$out" | grep -c '^ERROR selsudo_login_sudo_t is a permissive')"
+sudo semanage permissive -d selsudo_login_sudo_t
+sudo groupadd itstaff
+sudo usermod -aG itstaff frank
+sudo semanage login -a -s staff_u %itstaff
+out=$(sudo python3 /tmp/selsudo-check.py 2>&1)
+equals "check reports a member who is in another mapped group" 1 "$(echo "$out" | grep -c '^WARN .*frank is in ops-admins and also in itstaff')"
+sudo semanage login -d %itstaff
 sudo semodule -r selsudo_deny_guard >/dev/null 2>&1
 out=$(sudo python3 /tmp/selsudo-check.py 2>&1)
 equals "check reports a missing deny guard" 1 "$(echo "$out" | grep -c '^ERROR selsudo_deny_guard is not installed')"

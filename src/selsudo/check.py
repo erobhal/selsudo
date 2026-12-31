@@ -26,6 +26,7 @@ SUDO_CONF ="/etc/sudo.conf"
 SUDO_CONF_TYPE = "selsudo_sudo_conf_t"
 LOGIN_ROLE = "selsudo_login_r"
 LOGIN_DOMAIN = "selsudo_login_t"
+LOGIN_SUDO_DOMAIN = "selsudo_login_sudo_t"     # sudo_role_template makes it: members' sudo runs there
 LOGIN_SOURCES = ("local_login_t", "remote_login_t", "sshd_t", "sshd_session_t", "cockpit_session_t",
                  "crond_t", "init_t")
 LOGIN_CONTEXTS = "".join(f"system_r:{s}:s0\t{LOGIN_ROLE}:{LOGIN_DOMAIN}:s0\n" for s in LOGIN_SOURCES)
@@ -87,7 +88,7 @@ class Facts:
     labels: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)  # path -> (actual, rule)
     unreadable: set[str] = field(default_factory=set)  # label paths gather() could not read; in errors
     sudo_conf: str | None = None                                       # type of /etc/sudo.conf, if read
-    members: dict[str, set[str]] = field(default_factory=dict)        # group -> accounts that are members
+    members: dict[str, set[str]] = field(default_factory=dict)        # role or mapped group -> its accounts
     # SELinux's mode now; None: could not be read (gather() has added an error).
     enforce: str | None = None                                         # enforcing | permissive | disabled
     config_modes: list[str] | None = None                              # SELINUX= in /etc/selinux/config
@@ -237,6 +238,10 @@ def gather(configs: list[dict]) -> Facts:
             except OSError:
                 f.contexts[r["user"]] = None
             f.members[r["group"]] = _members(r["group"])
+        # Groups with a mapping of their own, too: a member of both gets only one of the mappings.
+        for name in f.logins:
+            if name.startswith("%"):
+                f.members[name[1:]] = _members(name[1:])
         for lab in c["labels"]:
             p = lab["path"]
             actual = rule = None
@@ -332,6 +337,10 @@ def _permissive_domains(roles: list[dict], f: Facts) -> list[Finding]:
     for d in sorted(set(domains) & f.permissive):
         out.append(("ERROR", (f"{d} is a permissive domain: role {domains[d]} is unrestricted root. "
                              f"Remove it with semanage permissive -d {d}")))
+    if LOGIN_SUDO_DOMAIN in f.permissive:
+        out.append(("ERROR", (f"{LOGIN_SUDO_DOMAIN} is a permissive domain: {LOGIN_GUARD} does not hold, and members "
+                             "can get root outside their role. Remove it with semanage permissive -d "
+                             f"{LOGIN_SUDO_DOMAIN}")))
     if LOGIN_DOMAIN in f.permissive:
         out.append(("ERROR", (f"{LOGIN_DOMAIN} is a permissive domain: members of every role group are not "
                              f"confined at login. Remove it with semanage permissive -d {LOGIN_DOMAIN}")))
@@ -410,7 +419,7 @@ def _forbidden_roles(roles: list[dict], f: Facts) -> list[Finding]:
 
 
 def _role_group_members(roles: list[dict], f: Facts) -> list[Finding]:
-    """Members whose own mapping overrides their group's, or who are in several role groups."""
+    """Members whose own mapping overrides their group's, or who are in several mapped groups."""
     out: list[Finding] = []
     # Explicit per-account mappings win over a group mapping.
     by_group = {r["group"]: r for r in roles}
@@ -418,7 +427,14 @@ def _role_group_members(roles: list[dict], f: Facts) -> list[Finding]:
     for group, accounts in f.members.items():
         for a in accounts:
             groups_of.setdefault(a, []).append(group)
-    for acct, groups in sorted(groups_of.items()):
+    for acct, all_groups in sorted(groups_of.items()):
+        groups = [g for g in all_groups if g in by_group]
+        if not groups:
+            continue
+        for g in sorted(set(all_groups) - set(groups)):
+            out.append(("WARN", (f"{acct} is in {', '.join(sorted(groups))} and also in {g}, which is mapped to "
+                                f"{f.logins.get(f'%{g}')}; only one mapping counts at login, and if it is that one, "
+                                "the role's sudo rule may give unrestricted root")))
         if acct in f.logins and f.logins[acct] not in {by_group[g]["user"] for g in groups}:
             out.append(("WARN", (f"{acct} is in {', '.join(sorted(groups))} but mapped to {f.logins[acct]} "
                                 "on its own; the account mapping wins over the group")))

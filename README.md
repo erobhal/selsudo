@@ -297,6 +297,9 @@ every file of those types, wherever the file is and whenever it was created:
   caches made by another library or renewed by another process may have another type.
 - Types the role's shell needs (`bin_t`, `shell_exec_t`, `lib_t`, `etc_t`, `proc_t`, terminal and standard
   device types, ...) are refused. A type that does not exist in the target policy stops `generate`.
+- Device types, such as `fixed_disk_device_t` for the raw disk, are refused: the denial covers files, directories and
+  links, not devices. Nor does it cover sockets and pipes. Those often share their type with files, so `generate`
+  cannot tell them apart.
 - `deny` and `deny_types` may be used together; a full-root role needs at least one of them.
 
 ### Other sudo rules of role members
@@ -551,7 +554,7 @@ use that clone, and it needs permission to push to `origin`:
 ```bash
 git clone git@gitlab.example:infra/control.git /var/lib/selsudo-web/control
 selsudo web --git /var/lib/selsudo-web/control --roles site-modules/profile/selsudo-roles \
-    --branch selsudo-web --base main --login off --bind 0.0.0.0 --cert web.crt --key web.key
+    --branch selsudo-web --base main --password-file web.password --cert web.crt --key web.key
 ```
 
 - Each save fetches, starts again from the branch on the remote (from `--base` the first time), writes the
@@ -566,7 +569,12 @@ selsudo web --git /var/lib/selsudo-web/control --roles site-modules/profile/sels
   role files. It listens on `127.0.0.1` unless `--bind` says otherwise, and without sign-in answers only
   to an address or a `--host` name (against DNS rebinding). `--login basic` signs in the account `--user`
   (default `admin`) with its password from `--password-file` (`<user> <password>` lines). The port is
-  8443 unless `--port` says otherwise. Use a proxy with your own sign-in in front of it for more.
+  8443 unless `--port` says otherwise.
+- Keep it on `127.0.0.1`. For use over the network, put a proxy with your own sign-in in front of it, and let the
+  proxy limit connections and sign-in attempts: `selsudo web` does not. Give the proxy's host name with `--host` if
+  you use `--login off` behind it.
+- It has one shared account, and every commit is made by `--author`. Git does not show who used the page, only the
+  proxy's log can. Where you must be able to trace each change to a person, edit the role files in git instead.
 - `--check CMD --targets a,b` adds a button that runs `CMD <target>` and shows the selsudo check report.
 - Directory mode (`--roles DIR --publish CMD`) is what the demo uses: the files are written in place and
   `CMD` builds and publishes them.
@@ -614,6 +622,8 @@ It changes nothing. It reports (exit code 1 on any ERROR):
 | A session that a member opened before the group was mapped, or before they were added to the group | Not confined, and it does not become so later. With the role's sudo rule it can give unrestricted root (`sudo -r unconfined_r`) until it ends | End the members' sessions, `tmux` and `screen` included, before the role is deployed and when you add someone: `loginctl terminate-user <account>`. `check` does not see old sessions |
 | Files of type `usr_t` that only root may read | Every role that can run a program that reads files can read them, whatever its role file says: the base policy lets all domains read `usr_t`, and the role guard covers only `etc_t`. This includes applications' files below `/opt` and `/usr`, and Puppet's cached catalog (`/opt/puppetlabs/puppet/cache/client_data/catalog/`), which can hold passwords in clear text | Keep passwords out of the catalog (`Deferred` functions) and out of `/opt`, or give those files a type of their own |
 | A person in two role groups | Only the first role works | One role group per person; `check` warns |
+| A person in a role group and in another group with an SELinux mapping (`semanage login`) | Only one mapping counts at login. If it is the other one, the role's sudo rule may give unrestricted root | Keep the groups apart; `check` warns about the members it can see (with SSSD the member list may be incomplete) |
+| With the Puppet module: a role moved between two groups whose names differ only in characters such as `.` and `-` (`app.admins`, `app-admins`) | Both get the same sudoers file name, so the old group's rule can outlive its mapping during the run, or longer if the run fails: unrestricted root for its members | Set the role file absent, let Puppet run, then add it with the new group |
 | An explicit per-user mapping | Overrides the group | `check` warns |
 | A setuid program created by a role with `manage` | Root for whoever runs it | Mount `nosuid`, or no `manage` where it matters |
 | Third-party SELinux modules with broad rules | The role may get more than its file says | Not detected |

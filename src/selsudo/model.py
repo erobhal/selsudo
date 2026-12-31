@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,10 @@ SENSITIVE_DIRS = (
     "/etc/xdg", "/etc/NetworkManager", "/etc/dhcp", "/etc/ppp", "/etc/containers", "/etc/libvirt",
     "/etc/aliases", "/etc/at.allow", "/etc/at.deny", "/etc/cron.allow", "/etc/cron.deny", "/etc/krb5.conf",
     "/etc/krb5.conf.d", "/etc/hosts.allow", "/etc/hosts.deny",
+    # The PAM stacks that /etc/pam.d links to, first-boot commands, helpers that root daemons or the kernel
+    # start, and key bindings of root's shells.
+    "/etc/authselect", "/etc/cloud", "/var/lib/cloud", "/etc/oddjobd.conf", "/etc/oddjobd.conf.d",
+    "/etc/request-key.conf", "/etc/request-key.d", "/etc/inputrc", "/etc/dbus-1", "/etc/binfmt.d", "/etc/qemu-ga",
     "/root", "/home", "/boot", "/bin", "/sbin", "/lib", "/lib64",
     "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/share/polkit-1",
     "/var/lib/selinux", "/var/spool/cron", "/var/log/audit", "/opt/puppetlabs",
@@ -111,8 +116,8 @@ NO_ASK_PASSWORD = "--no-ask-password"
 JOURNALCTL = "/usr/bin/journalctl"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 
-# The shared login module and the types it declares. A role file must not replace or extend them.
-RESERVED_NAMES = frozenset({"login", "login_guard"})
+# The shared login module with its types, and the guards. A role file must not replace or extend them.
+RESERVED_NAMES = frozenset({"login", "login_guard", "role_guard", "deny_guard"})
 RESERVED_PREFIX = "selsudo"
 
 _TYPE = re.compile(r"[a-z][a-z0-9]*(_[a-z0-9]+)*_t")
@@ -598,7 +603,7 @@ def _file_name(name: Any, problems: list[str]) -> str:
         problems.append("name: lower-case letters, digits and single underscores, at most 30 characters")
         return "invalid"
     if name in RESERVED_NAMES or name.startswith(RESERVED_PREFIX):
-        problems.append(f"name: {name} is reserved for selsudo's own login module")
+        problems.append(f"name: {name} is reserved for selsudo's own modules")
     return name
 
 
@@ -678,6 +683,14 @@ def _allow_list_role(rname: str, group: str, desc: str, r: dict, w: str, problem
     return role
 
 
+def _hidden_characters(text: str) -> list[str]:
+    """Characters a reviewer's tool may not show as they are: control characters and line breaks other than
+    LF (YAML ends a comment at some of them, git diff does not), and invisible or reordering ones."""
+    return [f"line {n}: the character U+{ord(c):04X} is not allowed: it can hide text from a reviewer"
+            for n, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1) for c in dict.fromkeys(line)
+            if c != "\t" and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")]
+
+
 def load(path: str | Path, force: bool = False) -> Config:
     path = Path(path)
     # The file name is written into comments of the generated files: odd characters could add lines there.
@@ -685,7 +698,11 @@ def load(path: str | Path, force: bool = False) -> Config:
         raise RoleFileError([(f"{path.name!r}: role file names may only contain letters, digits, '.', '_' "
                              "and '-', and must not start with '-'")])
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as e:
+        text = path.read_bytes().decode("utf-8-sig")   # as it is: read_text would turn a lone CR into LF
+        hidden = _hidden_characters(text)
+        if hidden:
+            raise RoleFileError([f"{path}: {p}" for p in hidden])
+        data = yaml.safe_load(text)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
         raise RoleFileError([f"{path}: {e}"]) from e
     return from_dict(data, source=path.name, force=force)
