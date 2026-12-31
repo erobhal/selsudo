@@ -1,32 +1,33 @@
 # Setting up a log server
 
-A small log server for the [short guide](short-guide.md), with rsyslog, which Rocky Linux already uses. Every server
-sends a copy of its syslog messages and audit records over TLS, and the log server files them per server. If you already
-have a log system, such as Graylog, Splunk or an ELK stack, use that instead: only the [sending part](#2-the-servers-that-send)
-applies, with the port and format your system wants. If your servers already send their syslog there, you only need the
+A small log server for the [short guide](short-guide.md), with rsyslog, which is available for most Linux
+distributions. Every system sends a copy of its syslog messages and audit records over TLS, and the log server files them
+per system. If you already have a log system, such as Graylog, Splunk or an ELK stack, use that instead: only the
+[sending part](#2-the-systems-that-send) applies, with the port and format your system wants. If your systems already send their syslog there, you only need the
 package `audispd-plugins` and the last two blocks of `logging.pp`.
 
-> The firewall rule, the log rotation and the cleaning of server names (`secpath-replace`) below have not been tested.
+> The firewall rule, the log rotation and the cleaning of host names (`secpath-replace`) below have not been tested.
 
 ```text
-   your servers                                      the log server
+   your systems                                      the log server
    +---------------------------+                     +--------------------------------------+
    | sudo --> rsyslog --------------- TLS, 6514 ---> | rsyslog                              |
-   | auditd --> audisp-syslog  |                     |   /var/log/remote/SERVER/sudo.log    |
-   |             --> rsyslog   |                     |   /var/log/remote/SERVER/audit.log   |
-   +---------------------------+                     |   /var/log/remote/SERVER/secure      |
-     keeps its own logs too                          |   /var/log/remote/SERVER/messages    |
+   | auditd --> audisp-syslog  |                     |   /var/log/remote/HOST/sudo.log      |
+   |             --> rsyslog   |                     |   /var/log/remote/HOST/audit.log     |
+   +---------------------------+                     |   /var/log/remote/HOST/secure        |
+     keeps its own logs too                          |   /var/log/remote/HOST/messages      |
                                                      +--------------------------------------+
 ```
 
-**Before you start**, replace `logserver.example.com`, `SERVER` and `192.0.2.0/24` with your own everywhere below. You need:
+**Before you start**, replace `logserver.example.com`, `HOST` and `192.0.2.0/24` with your own everywhere below. You need:
 
-- **A server of its own**, with Rocky Linux 9 or 10. Few people should have root there, and preferably not the same people
-  as on the other servers: that is the point of it.
+- **A Linux system of its own.** The commands and paths are for distributions that use `dnf`, such as Rocky Linux, RHEL and
+  Fedora. On others, the package names and the certificate paths differ. Few people should have root there, and preferably
+  not the same people as on the other systems: that is the point of it.
 - **Disk space.** The audit log is the largest part. A small web server can send about 10 MB in a week, and a busy one much more.
-- **A certificate** for the name `logserver.example.com`, with its key, from a CA that your servers trust. Without one,
+- **A certificate** for the name `logserver.example.com`, with its key, from a CA that your systems trust. Without one,
   anybody on the network could pretend to be the log server.
-- **The same time everywhere**, with chronyd, or you cannot put events from different servers in order.
+- **The same time everywhere**, with chronyd, or you cannot put events from different systems in order.
 
 ## 1. The log server
 
@@ -89,7 +90,7 @@ On the log server, as root:
 
    The SELinux policy already allows rsyslog to use port 6514.
 
-4. Let only your servers in. Here they are on the network `192.0.2.0/24`:
+4. Let only your systems in. Here they are on the network `192.0.2.0/24`:
 
    ```bash
    firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.0.2.0/24" port port="6514" protocol="tcp" accept'
@@ -117,7 +118,7 @@ On the log server, as root:
 
 If Puppet manages the log server too, put the same files there instead.
 
-## 2. The servers that send
+## 2. The systems that send
 
 Start a [change in Puppet](short-guide.md#how-to-make-a-change-in-puppet) (part A).
 
@@ -135,7 +136,7 @@ Start a [change in Puppet](short-guide.md#how-to-make-a-change-in-puppet) (part 
           queue.saveOnShutdown="on" action.resumeRetryCount="-1")
    ```
 
-   `x509/name` makes the server check the log server's certificate and name. The queue keeps messages on disk while the
+   `x509/name` makes the system check the log server's certificate and name. The queue keeps messages on disk while the
    log server cannot be reached, up to 256 MB.
 
 2. Create `modules/profile/manifests/logging.pp`:
@@ -183,27 +184,27 @@ Start a [change in Puppet](short-guide.md#how-to-make-a-change-in-puppet) (part 
 
    If your Puppet code already manages `rsyslog`, delete the `service` block and `'rsyslog'` from the list of packages.
 
-3. If the certificate comes from a CA of your own, the servers must trust it: the CA's certificate in
+3. If the certificate comes from a CA of your own, the systems must trust it: the CA's certificate in
    `/etc/pki/ca-trust/source/anchors/`, and then `update-ca-trust`.
 
-4. Add `include profile::logging` to the servers that should send, and finish with parts B and C, one server
+4. Add `include profile::logging` to the systems that should send, and finish with parts B and C, one system
    first. Do not include it on the log server itself.
 
 ## 3. Check it
 
-On one of the servers, run `sudo auditctl -m "log test"`. Then on the log server, as root:
+On one of the systems, run `sudo auditctl -m "log test"`. Then on the log server, as root:
 
 ```bash
-grep 'log test' /var/log/remote/SERVER/sudo.log
-grep 'log test' /var/log/remote/SERVER/audit.log
+grep 'log test' /var/log/remote/HOST/sudo.log
+grep 'log test' /var/log/remote/HOST/audit.log
 ```
 
-Both must be found. `ls /var/log/remote` shows what your servers are called there. If nothing arrives:
+Both must be found. `ls /var/log/remote` shows what your systems are called there. If nothing arrives:
 
 | Check | How |
 |---|---|
-| Does the server send? | `systemctl status rsyslog` on the server. Look for errors about TLS |
-| Does it reach the log server? | `nc -vz logserver.example.com 6514` on the server (the package `nmap-ncat`) |
+| Does the system send? | `systemctl status rsyslog` on the system. Look for errors about TLS |
+| Does it reach the log server? | `nc -vz logserver.example.com 6514` on the system (the package `nmap-ncat`) |
 | Does it trust the certificate? | `openssl s_client -connect logserver.example.com:6514 </dev/null` ends with `Verify return code: 0 (ok)` |
 | Only the audit records are missing? | `/etc/audit/plugins.d/syslog.conf` says `active = yes`, and auditd got the signal |
 

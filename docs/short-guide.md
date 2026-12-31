@@ -1,8 +1,9 @@
 # selsudo: the short guide
 
-This guide replaces one sudo rule with a safer one, on one server. You do not need to know SELinux.
+This guide replaces one sudo rule with a safer one, on one Linux system. You do not need to know SELinux.
 
-Tested on Rocky Linux 9 with selsudo v0.11.0.
+SELinux works on many Linux distributions, and on any kind of machine: a server, a virtual machine or a workstation.
+This guide was tested on Rocky Linux 9 with selsudo v0.11.0.
 
 ## The problem
 
@@ -12,12 +13,12 @@ This sudo rule lets the web administrators edit nginx's configuration:
 %webadmins ALL=(root) /usr/bin/vim /etc/nginx/*
 ```
 
-But vim can start other programs. Type `:!bash` in vim, and you have a root shell. The rule gives away the whole server.
+But vim can start other programs. Type `:!bash` in vim, and you have a root shell. The rule gives away the whole system.
 
 After this guide:
 
 - the web administrators can still do their job, with the same sudo commands
-- a shell started from vim can no longer reach the rest of the server
+- a shell started from vim can no longer reach the rest of the system
 - everything they run as root is logged with their name
 
 ## SELinux in one minute
@@ -34,20 +35,26 @@ selsudo writes the SELinux rules for you. You write a short file that says what 
 
 ## What you need
 
-- A server with Rocky Linux 9 or 10 that you want to protect. Start with a test server.
-- Puppet, with your Puppet code in git, and these modules in your `Puppetfile`: `puppet-selinux`, `puppetlabs-stdlib`
-  and `puppet-systemd`.
+- A Linux installation that you want to protect (selsudo is tested on Rocky Linux 9 and 10). Start with a test system.
+- A tool that manages its configuration. The guide uses Puppet, with the Puppet code in git, and these modules in your
+  `Puppetfile`: `puppet-selinux`, `puppetlabs-stdlib` and `puppet-systemd`. With another tool, the files and settings are
+  the same, but you write the code yourself.
 - A Linux machine with git and Docker, where selsudo is built. The guide calls it the **build machine**.
-- A log server that collects the logs from your servers, also the audit log. If you have none, [set one up](log-server.md)
-  first. If you have another system, search there for the same words as in the guide.
+- A log server that collects the logs from your systems, also the audit log. If you have none, [set one up](log-server.md)
+  first. If you use another log system, search there for the same words as in the guide.
 - A group of people who should get limited rights, and someone in it who can help you test.
-- Your own account, with full root and *not* in that group. Members of the group lose full root on the server.
-- A way to take a snapshot of the server, and to reach it if SSH stops working.
+- Your own account, with full root and *not* in that group. Members of the group lose full root on the system.
+- A way to take a snapshot of the system, and to reach it if SSH stops working.
 
 The guide uses nginx and a group called `webadmins` as its example. Use your own service and group instead. Replace
-words in capitals, such as `SERVER` and `USER`, with your own names.
+words in capitals, such as `HOST` and `USER`, with your own names.
 
-For Rocky Linux 10, write `el10` and `EL=10` where the guide says `el9` and `EL=9`.
+**Release 9 or 10.** The commands are written for release 9. For release 10, write `el10` and `EL=10` instead of `el9` and
+`EL=9`.
+
+**Another distribution.** The steps are the same, but package names, paths and some commands can differ, and selsudo must
+be adapted to it. That is a small job for RHEL and AlmaLinux, and a large one for Debian and Ubuntu.
+[Adding another operating system](../README.md#adding-another-operating-system) says what to change and how to test it.
 
 ## How to make a change in Puppet
 
@@ -65,7 +72,7 @@ git switch -c my_change
 Use a new name instead of `my_change` each time, with only small letters, digits and `_`.
 
 Now make the change that the step describes. The guide keeps your own modules in `modules/` and the settings of each
-server in `hiera/nodes/`. Change the paths if yours are different. If a file already exists, add to it instead of
+system in `hiera/nodes/`. Change the paths if yours are different. If a file already exists, add to it instead of
 pasting over it.
 
 **B. Try it.** Save the change and send it to the Puppet server:
@@ -76,7 +83,7 @@ git commit -m "Describe the change"
 git push -u origin my_change
 ```
 
-Then on the server. This only shows what would happen:
+Then on the system. This only shows what would happen:
 
 ```bash
 sudo /opt/puppetlabs/bin/puppet agent -t --noop --environment my_change
@@ -84,7 +91,7 @@ sudo /opt/puppetlabs/bin/puppet agent -t --noop --environment my_change
 
 If it says that the environment was not found, wait a few minutes and try again. If there are no red lines, go on.
 
-**C. Do it.** Merge the branch into `production` the way you normally do. Wait a few minutes, and then on the server:
+**C. Do it.** Merge the branch into `production` the way you normally do. Wait a few minutes, and then on the system:
 
 ```bash
 sudo /opt/puppetlabs/bin/puppet agent -t
@@ -125,8 +132,8 @@ class profile::audit {
 EOF
 ```
 
-Then open the class that your server gets, here `modules/profile/manifests/base.pp`, and add this line inside it. Other
-servers that use the same class get the change too. To start with one server, use a class that only it has.
+Then open the class that your system gets, here `modules/profile/manifests/base.pp`, and add this line inside it. Other
+systems that use the same class get the change too. To start with one system, use a class that only it has.
 
 ```puppet
   include profile::audit
@@ -134,7 +141,7 @@ servers that use the same class get the change too. To start with one server, us
 
 Finish with parts B and C.
 
-**Check it.** Ask someone in the group to log in to the server and run:
+**Check it.** Ask someone in the group to log in to the system and run:
 
 ```bash
 sudo vim /etc/nginx/nginx.conf
@@ -143,15 +150,15 @@ sudo vim /etc/nginx/nginx.conf
 In vim, type `:!id` and press Enter. Leave with `:q!`. Then on the log server, as root:
 
 ```bash
-grep 'key="privileged-cmd"' /var/log/remote/SERVER/audit.log | grep 'AUID="USER"' | tail -n 5
+grep 'key="privileged-cmd"' /var/log/remote/HOST/audit.log | grep 'AUID="USER"' | tail -n 5
 ```
 
 You should see `exe="/usr/bin/id"` and the name of the person. They ran `id` as root from inside vim, and the log knows it.
-(`ls /var/log/remote` shows what your server is called there.)
+(`ls /var/log/remote` shows what your system is called there.)
 
 ## Step 2: Turn on SELinux
 
-On the server, type `getenforce`. If it says `Enforcing`, go to step 3.
+On the system, type `getenforce`. If it says `Enforcing`, go to step 3.
 
 ### 2.1 Let it watch, without stopping anything
 
@@ -159,7 +166,7 @@ Start a change in Puppet (part A), and paste this:
 
 ```bash
 cat > modules/profile/manifests/selinux.pp <<'EOF'
-# @summary SELinux mode, per server from Hiera (selinux::mode).
+# @summary SELinux mode, per system from Hiera (selinux::mode).
 class profile::selinux {
   include selinux
 
@@ -174,11 +181,11 @@ class profile::selinux {
 }
 EOF
 
-echo 'selinux::mode: permissive' >> hiera/nodes/SERVER.yaml
+echo 'selinux::mode: permissive' >> hiera/nodes/HOST.yaml
 ```
 
-The last line adds to the server's own settings file in Hiera. That file must already exist, often with the full name of
-the server. If it already has a line with `selinux::mode`, change that line instead.
+The last line adds to the system's own settings file in Hiera. That file must already exist, often with the full name of
+the system. If it already has a line with `selinux::mode`, change that line instead.
 
 In `base.pp`, add one more line, below the one from step 1:
 
@@ -188,18 +195,18 @@ In `base.pp`, add one more line, below the one from step 1:
 
 Finish with parts B and C.
 
-Now take a snapshot of the server, and restart it:
+Now take a snapshot of the system, and restart it:
 
 ```bash
 sudo systemctl reboot
 ```
 
-This start takes longer than usual, on a large server up to an hour. The server restarts once more by itself. When it is
+This start takes longer than usual, on a large system up to an hour. The system restarts once more by itself. When it is
 back, `getenforce` says `Permissive`.
 
 ### 2.2 Wait a week, then look
 
-Let the server work as usual for a week. Then restart nginx, open the website, and ask what SELinux would have stopped:
+Let the system work as usual for a week. Then restart nginx, open the website, and ask what SELinux would have stopped:
 
 ```bash
 sudo systemctl restart nginx
@@ -209,21 +216,21 @@ sudo ausearch -m AVC,USER_AVC -ts week-ago | audit2why
 - **`<no matches>`**: nothing. Go on.
 - **Anything else**: fix it before you go on. The usual reason is files in an unusual place, such as a website in
   `/data/www`. [How to fix it](implementation-guide.md#step-4-fix-the-causes-once-for-every-server-of-the-same-kind).
-  Then restart the server, use it, and run the same command with `-ts boot`.
+  Then restart the system, use it, and run the same command with `-ts boot`.
 
 ### 2.3 Turn it on
 
-Log in to the server, type `sudo -i`, and leave that window open. It is your way back.
+Log in to the system, type `sudo -i`, and leave that window open. It is your way back.
 
 Start a change in Puppet (part A):
 
 ```bash
-sed -i 's/^selinux::mode:.*/selinux::mode: enforcing/' hiera/nodes/SERVER.yaml
+sed -i 's/^selinux::mode:.*/selinux::mode: enforcing/' hiera/nodes/HOST.yaml
 ```
 
 Finish with parts B and C.
 
-**Check it.** `getenforce` says `Enforcing`, the website works, and you can log in to the server in a new window.
+**Check it.** `getenforce` says `Enforcing`, the website works, and you can log in to the system in a new window.
 
 **If something stopped working**, type this in the window you left open. SELinux then stops nothing again:
 
@@ -327,7 +334,7 @@ git push -u origin webadmins
 The colleague reads `roles/web.yaml` and answers one question: is this what the group should be able to do? If yes, merge
 the branch into `main`.
 
-## Step 4: Put the role on the server
+## Step 4: Put the role on the system
 
 Start a change in Puppet (part A).
 
@@ -341,7 +348,7 @@ echo "mod 'selsudo', :local => true" >> Puppetfile
 echo 'modules/profile/files/selsudo/** -text' >> .gitattributes
 
 cat > modules/profile/manifests/selsudo.pp <<'EOF'
-# @summary The selsudo roles of this server, chosen in Hiera (profile::selsudo::roles).
+# @summary The selsudo roles of this system, chosen in Hiera (profile::selsudo::roles).
 #
 # @param roles
 #   Role file name => present or absent. Never just delete a line: set it to absent first.
@@ -377,7 +384,7 @@ And in `base.pp`, one more line, below the others:
   include profile::selsudo
 ```
 
-**Copy the role** that you built, and give it to the server:
+**Copy the role** that you built, and give it to the system:
 
 ```bash
 git clone --depth 1 --branch main git@git.example.com:infra/selsudo-roles.git /tmp/selsudo-roles
@@ -386,7 +393,7 @@ mkdir -p modules/profile/files/selsudo
 cp -r /tmp/selsudo-roles/out/* modules/profile/files/selsudo/
 rm -rf /tmp/selsudo-roles
 
-cat >> hiera/nodes/SERVER.yaml <<'EOF'
+cat >> hiera/nodes/HOST.yaml <<'EOF'
 profile::selsudo::roles:
   web: present
 EOF
@@ -396,9 +403,9 @@ If the file already has `profile::selsudo::roles:`, only add the line `web: pres
 
 Before you finish the change:
 
-1. Take a snapshot of the server.
-2. Log in to the server, type `sudo -i`, and leave that window open.
-3. Ask the web administrators to log out of the server.
+1. Take a snapshot of the system.
+2. Log in to the system, type `sudo -i`, and leave that window open.
+3. Ask the web administrators to log out of the system.
 
 Finish with parts B and C. Part C takes about a minute the first time.
 
@@ -415,7 +422,7 @@ rule is still there.
 
 ## Step 5: Test it
 
-Ask someone in the group to log in to the server again and try. Both should work:
+Ask someone in the group to log in to the system again and try. Both should work:
 
 ```bash
 sudo systemctl --no-ask-password restart nginx
@@ -433,7 +440,7 @@ Now let them try to break out, in vim:
 The attempt is in the log. On the log server, as root:
 
 ```bash
-grep 'AUID="USER"' /var/log/remote/SERVER/audit.log | grep 'exe="/usr/bin/cat"' | tail -n 1
+grep 'AUID="USER"' /var/log/remote/HOST/audit.log | grep 'exe="/usr/bin/cat"' | tail -n 1
 ```
 
 You should see `success=no` and the name of the person.
@@ -447,9 +454,9 @@ Good to know for the group:
 
 Let the web administrators work for a few days. Then remove the old sudo rule with a change in
 Puppet. If the rule is a `file` in Puppet, set `ensure => absent`. If you only delete the code, the rule stays on the
-server.
+system.
 
-**Check it.** On the server, with the name of someone in the group:
+**Check it.** On the system, with the name of someone in the group:
 
 ```bash
 sudo -l -U USER
