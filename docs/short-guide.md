@@ -368,6 +368,29 @@ The old rule is gone, and the rules with `ROLE=webadmin_r` are left. You are don
 
 For other groups and services, go on with [Adapting selsudo](adapting.md).
 
+## The other way round: everything except
+
+The role in this guide lists what the group *may* do. That is how SELinux rules are normally written.
+
+selsudo can also do the opposite: give a group everything root may do, except what you list.
+
+```yaml
+name: ops
+roles:
+  ops:
+    group: ops-admins
+    full_root: true
+    deny:
+      - /etc/shadow
+      - /etc/webshop/secret(/.*)?
+```
+
+`(/.*)?` means the directory and everything in it. You build the role and put it on the system in the same way. With the
+audit rule from step 1, every program the group starts as root is still logged with the person's name.
+
+This stops mistakes and casual reading. It does not stop someone who is determined to get around it. Give it only to
+people you would trust with full root, and use a role like the one in this guide when you can.
+
 ## Read more
 
 | | |
