@@ -3,7 +3,6 @@
 This guide replaces one sudo rule with a safer one, on one Linux system. You do not need to know SELinux.
 
 SELinux works on many Linux distributions, and on any kind of machine: a server, a virtual machine or a workstation.
-This guide was tested on Rocky Linux 9 with selsudo v0.11.0.
 
 ## The problem
 
@@ -35,7 +34,8 @@ selsudo writes the SELinux rules for you. You write a short file that says what 
 
 ## What you need
 
-- A Linux installation that you want to protect (selsudo is tested on Rocky Linux 9 and 10). Start with a test system.
+- A Linux installation that you want to protect (selsudo is tested on Rocky Linux 9 and 10, and the commands in this guide
+  on Rocky Linux 9 with selsudo v0.11.0). Start with a test system.
 - A tool that manages its configuration. The guide uses Puppet, with the Puppet code in git, and these modules in your
   `Puppetfile`: `puppet-selinux`, `puppetlabs-stdlib` and `puppet-systemd`. With another tool, the files and settings are
   the same, but you write the code yourself.
@@ -43,21 +43,22 @@ selsudo writes the SELinux rules for you. You write a short file that says what 
 - A log server that collects the logs from your systems, also the audit log. If you have none, [set one up](log-server.md)
   first. If you use another log system, search there for the same words as in the guide.
 - A group of people who should get limited rights, and someone in it who can help you test.
-- Your own account, with full root and *not* in that group. Members of the group lose full root on the system.
+- Your own account, with full root and *not* in that group. Members of the group lose full root on the
+  system: all their sudo rules, also old ones, can then only reach what the role allows.
 - A way to take a snapshot of the system, and to reach it if SSH stops working.
 
 The guide uses nginx and a group called `webadmins` as its example. Use your own service and group instead. Replace
 words in capitals, such as `HOST` and `USER`, with your own names.
 
-**Release 9 or 10.** The commands are written for release 9. For release 10, write `el10` and `EL=10` instead of `el9` and
-`EL=9`.
+**Rocky Linux 9 or 10.** The commands are written for 9. For 10, write `el10` and `EL=10` instead of `el9` and `EL=9`. If you
+have both, run `docker build` and `tools/remote.sh` in step 3 once for each, but `rm -rf` only once.
 
 **Another distribution.** The steps are the same, but package names, paths and some commands can differ, and selsudo must
 be adapted to it. That is a small job for RHEL and AlmaLinux, and a large one for Debian and Ubuntu.
 [Adding another operating system](../README.md#adding-another-operating-system) says what to change and how to test it.
 
-The guide keeps your own Puppet modules in `modules/` and the settings of each system in `hiera/nodes/`. Change the paths
-if yours are different. Make and roll out the changes the way you normally do.
+Paths such as `modules/` and `hiera/nodes/` are examples. Use your own layout, and make and roll out the changes the way you
+normally do.
 
 ## Step 1: Log everything that is done as root
 
@@ -92,7 +93,8 @@ class profile::audit {
 }
 ```
 
-Then include `profile::audit` on the system, and let Puppet run.
+Then include `profile::audit` on the system, and let Puppet run. If your audit rules are locked (`-e 2`), restart the system
+to load the new ones.
 
 **Check it.** Ask someone in the group to log in to the system and run:
 
@@ -111,7 +113,11 @@ You should see `exe="/usr/bin/id"` and the name of the person. They ran `id` as 
 
 ## Step 2: Turn on SELinux
 
-On the system, type `getenforce`. If it says `Enforcing`, go to step 3.
+On the system, type `getenforce`:
+
+- `Enforcing`: go to step 3.
+- `Permissive`: do all of step 2, but skip the restart in 2.1.
+- `Disabled`: do all of step 2.
 
 ### 2.1 Let it watch, without stopping anything
 
@@ -139,9 +145,10 @@ Include `profile::selinux` on the system, and set the mode in its Hiera file, `h
 selinux::mode: permissive
 ```
 
-Let Puppet run. Then take a snapshot of the system, and restart it.
+Take a snapshot of the system. Then let Puppet run, and restart the system.
 
-This start takes longer than usual, on a large system up to an hour. The system restarts once more by itself. When it is
+SELinux now marks every file with a label that says what kind of file it is. That makes this start slower than usual, on a
+large system up to an hour. The system restarts once more by itself. When it is
 back, `getenforce` says `Permissive`.
 
 ### 2.2 Wait a week, then look
@@ -152,6 +159,8 @@ Let the system work as usual for a week. Then restart nginx, open the website, a
 sudo systemctl restart nginx
 sudo ausearch -m AVC,USER_AVC -ts week-ago | audit2why
 ```
+
+`AVC` is the log's name for something that SELinux stopped, or would have stopped.
 
 - **`<no matches>`**: nothing. Go on.
 - **Anything else**: fix it before you go on. The usual reason is files in an unusual place, such as a website in
@@ -178,8 +187,8 @@ setenforce 0
 sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config
 ```
 
-Then go back to 2.2 and look for the reason. When it is fixed, type
-`sudo /opt/puppetlabs/bin/puppet agent --enable`.
+Then go back to 2.2 and look for the reason. When it is fixed, open a window with `sudo -i` again and
+type `/opt/puppetlabs/bin/puppet agent --enable`. The next Puppet run turns SELinux on again.
 
 ## Step 3: Write the role
 
@@ -328,7 +337,7 @@ Now let them try to break out, in vim:
 
 | Type | You should see |
 |---|---|
-| `:!id -Z` | `webadmin_u:webadmin_r:webadmin_t...` You are still in the role |
+| `:!id -Z` | `webadmin_u:webadmin_r:webadmin_t...` This is the label of the process. `webadmin_t` is what limits it: you are still in the role |
 | `:!cat /etc/shadow` | `Permission denied`, although you are root |
 | `:q!` | vim closes |
 
@@ -355,7 +364,7 @@ Let the web administrators work for a few days. Then remove the old sudo rule.
 sudo -l -U USER
 ```
 
-Only the rule with `ROLE=webadmin_r` is left. You are done.
+The old rule is gone, and the rules with `ROLE=webadmin_r` are left. You are done.
 
 For other groups and services, go on with [Adapting selsudo](adapting.md).
 

@@ -27,7 +27,7 @@ package `audispd-plugins` and the last two blocks of `logging.pp`.
 - **Disk space.** The audit log is the largest part. A small web server can send about 10 MB in a week, and a busy one much more.
 - **A certificate** for the name `logserver.example.com`, with its key, from a CA that your systems trust. Without one,
   anybody on the network could pretend to be the log server.
-- **The same time everywhere**, with chronyd, or you cannot put events from different systems in order.
+- **Synchronized clocks** on all systems, or you cannot put events from different systems in order.
 
 ## 1. The log server
 
@@ -44,7 +44,7 @@ On the log server, as root:
 2. Create `/etc/rsyslog.d/10-remote.conf`:
 
    ```text
-   # Receives syslog over TLS and files it per server under /var/log/remote/.
+   # Receives syslog over TLS and files it per system under /var/log/remote/.
    global(
        defaultNetstreamDriver="ossl"
        defaultNetstreamDriverCAFile="/etc/pki/tls/certs/ca-bundle.crt"
@@ -88,7 +88,7 @@ On the log server, as root:
    ss -tlnp | grep 6514               # rsyslogd listens
    ```
 
-   The SELinux policy already allows rsyslog to use port 6514.
+   SELinux already allows rsyslog to use port 6514.
 
 4. Let only your systems in. Here they are on the network `192.0.2.0/24`:
 
