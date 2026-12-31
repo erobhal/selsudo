@@ -199,7 +199,7 @@ A role is a file that says what a group may do. All of step 3 is on the build ma
 Fetch selsudo and build its Docker image:
 
 ```bash
-git clone --branch v0.11.0 https://github.com/erobhal/selsudo.git ~/selsudo
+git clone --branch v0.12.0 https://github.com/erobhal/selsudo.git ~/selsudo
 cd ~/selsudo
 sudo docker build --build-arg EL=9 -t selsudo-build-el9 - < build/Dockerfile
 ```
