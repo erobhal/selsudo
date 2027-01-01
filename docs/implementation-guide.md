@@ -632,8 +632,8 @@ kind, then put the fixes in Puppet, so that every server of that kind gets them,
 
 > **Not released yet.** `selsudo customizations` is on the branch
 > [`customizations`](https://github.com/erobhal/selsudo/tree/customizations), not in a release. Step 4 below
-> shows how to run it from there. Without it, write the Puppet class by hand, see *Without selsudo* at the end
-> of this step.
+> shows how to run it from there. Without it, write the Puppet class by hand, see
+> [Without selsudo](#without-selsudo) at the end of this step.
 
 In the example environment, `web01` serves static files from `/data/www` and forwards `/app/` to an
 application on port 8091, and `db01` keeps its PostgreSQL data in `/data/pgsql`.
@@ -838,7 +838,7 @@ is how the second record for port 8091 above shows that the port label alone doe
        --class profile::web_selinux -o web_selinux.pp
    ```
 
-   With selsudo installed, the command is `selsudo customizations` with the same options.
+   No release has this command yet, so an installed selsudo does not know it.
 
    The file holds a Puppet class for `puppet-selinux`, here (without the comment at the top):
 
@@ -966,7 +966,9 @@ sudo restorecon -Rnv /data 2>/dev/null
 `restorecon -Rnv` lists nothing: every file has the label the rules give. Records for the paths and ports you
 fixed may still be in the log from before the fix, but none come with a later time.
 
-**Without selsudo.** The tool only translates. To write the class by hand, each fix in step 2 has one
+#### Without selsudo
+
+The tool only translates. To write the class by hand, each fix in step 2 has one
 resource in `puppet-selinux`:
 
 | On the server | In Puppet |
@@ -1302,7 +1304,7 @@ give more than they seem to:
 | auditors: `less /var/log/*` | `!sh` in less starts a root shell, and `/var/log/../../etc/shadow` matches the pattern |
 
 selsudo replaces such rules with roles. A role is a short file: which group, which files and services it
-manages, and what is always kept from it. selsudo writes an SELinux policy and a sudo rule from it, so that
+manages. selsudo writes an SELinux policy and a sudo rule from it, so that
 `sudo` runs the role's commands in an SELinux domain that may only touch what the role file names, apart from
 the [known gaps](../README.md#6-what-selsudo-does-not-protect-against). A shell started from vim is then still in
 that domain.
@@ -1360,10 +1362,11 @@ class, not restarts.
 Merge, push and wait for r10k as before, then check whether the scheduled run has already installed it
 (`rpm -q git`); otherwise run `sudo /opt/puppetlabs/bin/puppet agent -t`.
 
-Then, as yourself on `admin01`, fetch selsudo:
+Then, as yourself on `admin01`, fetch selsudo. Write the [latest version](https://github.com/erobhal/selsudo/tags) instead of
+`vX.Y.Z`, here and in the rest of this guide. The results from the lab name the version they were made with.
 
 ```bash
-git clone --branch v0.8.2 https://github.com/erobhal/selsudo.git ~/selsudo
+git clone --branch vX.Y.Z https://github.com/erobhal/selsudo.git ~/selsudo
 ```
 
 git says that you are in a "detached HEAD" state. That is expected: you have a tag, not a branch.
@@ -1372,7 +1375,7 @@ git says that you are in a "detached HEAD" state. That is expected: you have a t
 
 ```bash
 rpm -q git                                # git-2.x
-git -C ~/selsudo describe --tags          # v0.8.2
+git -C ~/selsudo describe --tags          # the version you chose
 ls ~/selsudo/build/Dockerfile             # the recipe for the build containers
 ```
 
@@ -1814,11 +1817,11 @@ git switch -c selsudo-web
    `Puppetfile` (r10k removes anything in `modules/` that the `Puppetfile` does not list):
 
    ```bash
-   git clone --quiet --depth 1 --branch v0.8.2 https://github.com/erobhal/selsudo.git /tmp/selsudo-v0.8.2
-   cp -r /tmp/selsudo-v0.8.2/puppet/selsudo modules/selsudo
-   rm -rf /tmp/selsudo-v0.8.2
+   git clone --quiet --depth 1 --branch vX.Y.Z https://github.com/erobhal/selsudo.git /tmp/selsudo-release
+   cp -r /tmp/selsudo-release/puppet/selsudo modules/selsudo
+   rm -rf /tmp/selsudo-release
    cat >> Puppetfile <<'EOF'
-   # selsudo v0.8.2: puppet/selsudo from github.com/erobhal/selsudo, copied in (r10k cannot install a module
+   # selsudo vX.Y.Z: puppet/selsudo from github.com/erobhal/selsudo, copied in (r10k cannot install a module
    # from a subdirectory of a repository).
    mod 'selsudo', :local => true
    EOF
@@ -2311,7 +2314,7 @@ stopped, and the old `(postgres) ALL` becomes narrower than before.
 **Do this.** The same way as an update of selsudo (*Updating selsudo* below), with the role file change in the
 same branch:
 
-1. On `admin01`, fetch selsudo 0.9.0 (`git fetch --tags && git checkout v0.9.0`).
+1. On `admin01`, fetch selsudo 0.9.0 (`git fetch --tags && git checkout v0.9.0`). Skip this if yours is newer.
 2. Take a snapshot of `db01` and `web01` (item 6). `web01` changes too: the web role gets its own Defaults line.
 3. In the role repository, on a branch, add `connect` and `types` to `roles/db.yaml`, generate both role files for
    both releases (item 2) and copy `out` (item 3). `git status` shows every generated file changed (the version)
@@ -2423,7 +2426,7 @@ reports it as not existing yet. `dave`, the only member, is in no other role gro
 **Do this.**
 
 1. On `admin01`, fetch selsudo 0.10.0 (`cd ~/selsudo && git fetch --tags && git checkout v0.10.0`). `logs:` is
-   new in 0.10.0.
+   new in 0.10.0. Skip this if yours is newer.
 
 2. In the role repository, on a branch, write the role file:
 
@@ -2570,7 +2573,7 @@ step is for auditors who also read the logs on the servers themselves.
 **Do this.**
 
 1. On `admin01`, fetch selsudo 0.11.0 (`cd ~/selsudo && git fetch --tags && git checkout v0.11.0`). `policy:` is
-   new in 0.11.0.
+   new in 0.11.0. Skip this if yours is newer.
 
 2. In the role repository, on a branch, write the role file:
 
@@ -2706,7 +2709,7 @@ A new selsudo release changes the generated files, even when the role files stay
 into every one of them, and a fix may change the policy. In the lab, selsudo 0.8.2 (search in `/dev/pts` for the
 role domains) went through the same path as a role change. Nothing new is needed for it:
 
-1. On `admin01`, fetch the release: `cd ~/selsudo && git fetch --tags && git checkout v0.8.2`.
+1. On `admin01`, fetch the release: `cd ~/selsudo && git fetch --tags && git checkout vX.Y.Z`.
 2. In the role repository, on a branch: generate again for both releases (step 5, items 2–3), commit and push.
 3. Review the pull request (step 6). Every generated file changes; the `.te` files show what really changed.
 4. Copy the output to the control repository (step 7, *Later role changes*) and let Puppet run.

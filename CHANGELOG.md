@@ -2,6 +2,13 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The Puppet module's metadata lists only Rocky Linux 9 and 10, the systems selsudo is tested on. Red Hat Enterprise
+  Linux was listed without having been tested. The module itself is unchanged.
+
 ## [0.12.0] - 2026-12-31
 
 ### Security
