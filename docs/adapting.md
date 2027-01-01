@@ -19,15 +19,16 @@ Look at what the group has today: `sudo -l -U <member>` as root. Then ask what t
 
 ## 2. Start from an example
 
-Copy the example closest to your case and change the names. Four of them replace real sudo rules and have been
-tested on Rocky Linux 9 and 10. `myapp.yaml` is made for selsudo's own tests; use it for the format only.
+Copy the example closest to your case and change the names. Four of them replace real sudo rules. All build
+for Rocky Linux 9 and 10, and the table says where each has been used on a server. `myapp.yaml` is made for selsudo's own
+tests; use it for the format only.
 
-| Example | For |
-|---|---|
-| [web.yaml](../examples/web.yaml) | A service with its own configuration and logs |
-| [db.yaml](../examples/db.yaml) | A service used through a client, with data outside the usual directories |
-| [ops.yaml](../examples/ops.yaml) | Restarting named services, and the journal |
-| [audit.yaml](../examples/audit.yaml) | Reading logs |
+| Example | For | Used on |
+|---|---|---|
+| [web.yaml](../examples/web.yaml) | A service with its own configuration and logs | Rocky 9 |
+| [db.yaml](../examples/db.yaml) | A service used through a client, with data outside the usual directories | Rocky 10 |
+| [ops.yaml](../examples/ops.yaml) | Restarting named services, and the journal | Rocky 9 and 10 |
+| [audit.yaml](../examples/audit.yaml) | Reading logs | Rocky 9 and 10 |
 
 ## 3. From sudo rule to role
 

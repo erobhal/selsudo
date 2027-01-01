@@ -53,6 +53,8 @@ is useful on its own. The [full implementation guide](docs/implementation-guide.
 troubleshooting for every step.
 
 selsudo is free software (MIT license), tested in a lab on Rocky Linux 9 and 10, not yet in production.
+Red Hat Enterprise Linux itself has not been tested. It should work after a small
+[adaptation](#adding-another-operating-system), since its policy is close to Rocky's.
 
 ---
 
@@ -418,6 +420,11 @@ and warns about one it does not find: on a server that group gets no mapping, th
 error and nobody gets the role. It's only a warning, because the result means nothing unless this host uses the
 same directory as the servers.
 
+**When the platform's policy is updated.** The roles are built against the `selinux-policy-devel` of the build
+container. When the servers get a newer `selinux-policy`, for example with a new minor release, build the container
+again with fresh packages (`docker build --pull --no-cache ...`), generate the roles again and read what changed in the
+`.te` files. Deploy to a test server first, run `check` there and try each role.
+
 ## 4. Deploy (Puppet)
 
 `puppet/selsudo` is a Puppet module that deploys the output with Puppet resources only: no
@@ -626,6 +633,8 @@ It does not report:
 
 | Gap | Result | What to do |
 |---|---|---|
+| SELinux not enforcing, now or after the next boot, or a selsudo domain made permissive | SELinux no longer limits the roles (or that one). A rule with `ALL` is then unrestricted root; with a `commands` list, the list is the only limit left | Keep enforcing with Puppet, and watch `check`: it reports each as an ERROR (section 5) |
+| `types` in a role file | The role gets every file of the type on the server, also files that get the type later | Name the narrowest type, and use `files` where you can |
 | A second, unconfined account for the same person, then `su` to the role account | Unrestricted root (`su` has no pam_selinux) | One account per person on these servers |
 | A `ROLE=` rule in sudoers for a group without mapping | Unrestricted root via `sudo -r unconfined_r` | Deploy in the order of section 4; `check` reports it. With the Puppet module: rules only in `/etc/selsudo/sudoers.d` (purged), and with `manage_sudoers => false` your own rules ordered around `Selinux::Login` both ways |
 | `selsudo::login` removed while a role module stays installed | The guard goes, the login module cannot: root in the login domain, then `sudo -u` anyone | Roles absent first (the catalog refuses the opposite in one manifest); `check` reports it |

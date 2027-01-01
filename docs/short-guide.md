@@ -35,8 +35,9 @@ selsudo writes the SELinux rules for you. You write a short file that says what 
 
 ## What you need
 
-- A Linux installation that you want to protect (selsudo is tested on Rocky Linux 9 and 10, and the commands in this guide
-  on Rocky Linux 9 with selsudo v0.11.0). Start with a test system.
+- A Linux installation that you want to protect (selsudo is tested on Rocky Linux 9 and 10). Start with a test
+  system. The steps in this guide were run on Rocky Linux 9 with selsudo v0.11.0, the version before the one you
+  fetch in step 3.
 - A tool that manages its configuration. The guide uses Puppet, with the Puppet code in git, and these modules in your
   `Puppetfile`: `puppet-selinux`, `puppetlabs-stdlib` and `puppet-systemd`. With another tool, the files and settings are
   the same, but you write the code yourself. Keep the order in
@@ -45,7 +46,8 @@ selsudo writes the SELinux rules for you. You write a short file that says what 
 - A Linux machine with git and Docker, where selsudo is built. The guide calls it the **build machine**.
 - A log server that collects the logs from your systems, also the audit log. If you have none, [set one up](log-server.md)
   first. If you use another log system, search there for the same words as in the guide.
-- A group of people who should get limited rights, and someone in it who can help you test.
+- A group of people who should get limited rights, and someone in it who can help you test. The system must know the group
+  before you give it a role: `getent group webadmins` should print a line.
 - Your own account, with full root and *not* in that group. Members of the group lose full root on the
   system: all their sudo rules, also old ones, can then only reach what the role allows.
 - A way to take a snapshot of the system, and to reach it if SSH stops working.
@@ -168,6 +170,7 @@ sudo ausearch -m AVC,USER_AVC -ts week-ago | audit2why
 - **`<no matches>`**: nothing. Go on.
 - **Anything else**: fix it before you go on. The usual reason is files in an unusual place, such as a website in
   `/data/www`. [How to fix it](implementation-guide.md#step-4-fix-the-causes-once-for-every-server-of-the-same-kind).
+  That step uses a command that is not released yet. Use [the table without it](implementation-guide.md#without-selsudo).
   Then restart the system, use it, and run the same command with `-ts boot`.
 
 ### 2.3 Turn it on
@@ -365,6 +368,7 @@ Every line should start with `OK`. It changes nothing, so you can run it again a
 
 Good to know for the group:
 
+- Their normal login is limited too, also without sudo. For example, they can no longer read the system journal.
 - Without `--no-ask-password`, `systemctl` works too, but prints an error that you can ignore.
 - With any other option added, such as `status nginx --no-pager`, sudo says no. `sudo -l` shows the exact commands.
 
