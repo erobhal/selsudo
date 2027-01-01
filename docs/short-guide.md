@@ -17,7 +17,8 @@ But vim can start other programs. Type `:!bash` in vim, and you have a root shel
 After this guide:
 
 - the web administrators can still do their job, with the same sudo commands
-- a shell started from vim can no longer reach the rest of the system
+- a shell started from vim can only reach what the role allows, apart from some known gaps:
+  [What the role does not stop](#what-the-role-does-not-stop)
 - everything they run as root is logged with their name
 
 ## SELinux in one minute
@@ -38,7 +39,9 @@ selsudo writes the SELinux rules for you. You write a short file that says what 
   on Rocky Linux 9 with selsudo v0.11.0). Start with a test system.
 - A tool that manages its configuration. The guide uses Puppet, with the Puppet code in git, and these modules in your
   `Puppetfile`: `puppet-selinux`, `puppetlabs-stdlib` and `puppet-systemd`. With another tool, the files and settings are
-  the same, but you write the code yourself.
+  the same, but you write the code yourself. Keep the order in
+  [Deploying without Puppet](manual/admin-manual.html#manual) (open it in a browser from your clone): a sudo rule
+  that is in place before its SELinux parts can give full root.
 - A Linux machine with git and Docker, where selsudo is built. The guide calls it the **build machine**.
 - A log server that collects the logs from your systems, also the audit log. If you have none, [set one up](log-server.md)
   first. If you use another log system, search there for the same words as in the guide.
@@ -249,11 +252,12 @@ tools/remote.sh el9 \
      selsudo lint --check out/el9/check --roles-list out/roles.list site-roles/*.yaml'
 ```
 
-You should see some lines with `NOTE` and then `wrote out/el9`. `NOTE` is only information. If you see `WARNING` or
-`ERROR`, stop and read what it says.
+You should see some lines with `NOTE` and then `wrote out/el9`. A `NOTE` is not an error, but
+read it: it can say that the group gets more than the paths you wrote, such as every file with the same SELinux label. If
+you see `WARNING` or `ERROR`, stop and read what it says.
 
-Commit the role file, and let a colleague review it. They answer one question: is this what the group should be able to
-do? The built files are committed with your Puppet code in step 4.
+Commit the role file, and let a colleague review it together with the `NOTE` lines. They answer one question: is this what
+the group should be able to do? The built files are committed with your Puppet code in step 4.
 
 ## Step 4: Put the role on the system
 
@@ -309,17 +313,18 @@ Before you roll it out:
 
 1. Take a snapshot of the system.
 2. Log in to the system, type `sudo -i`, and leave that window open.
-3. Ask the web administrators to log out of the system.
-
-Then let Puppet run. It takes about a minute the first time.
-
-**Then log out everyone in the group who is still logged in.** The role only works from the next login, and an old login
-could use the new rule to get full root:
+3. Log out everyone in the group. This also ends what they left running in `tmux` or `screen`:
 
 ```bash
 loginctl list-users
 sudo loginctl terminate-user USER
 ```
+
+Then let Puppet run. It takes about a minute the first time.
+
+**Then run the same two commands again**, for anyone in the group who logged in meanwhile. The role only works from the
+next login, and an old login could use the new rule to get full root. For the same reason, log a person out when you add
+them to the group later.
 
 **If something goes wrong**, change `present` to `absent` in the Hiera file and let Puppet run. The old sudo rule is
 still there.
@@ -349,6 +354,15 @@ grep 'AUID="USER"' /var/log/remote/HOST/audit.log | grep 'exe="/usr/bin/cat"' | 
 
 You should see `success=no` and the name of the person.
 
+Last, check the system itself. Copy `~/selsudo/src/selsudo/check.py` from the build machine to the system, and run it there
+with your own account:
+
+```bash
+sudo python3 check.py
+```
+
+Every line should start with `OK`. It changes nothing, so you can run it again at any time.
+
 Good to know for the group:
 
 - Without `--no-ask-password`, `systemctl` works too, but prints an error that you can ignore.
@@ -368,6 +382,16 @@ The old rule is gone, and the rules with `ROLE=webadmin_r` are left. You are don
 
 For other groups and services, go on with [Adapting selsudo](adapting.md).
 
+## What the role does not stop
+
+The role is a much tighter limit than the old sudo rule, but not a perfect one. From a shell in vim, the group can still:
+
+- turn any service on or off at the next start of the system, with `systemctl enable` and `disable`
+- do what nginx can do, because they can change its configuration and restart it
+- read some files that are otherwise only for root, such as Puppet's saved catalog, which can contain passwords
+
+[All known gaps](../README.md#6-what-selsudo-does-not-protect-against), and what to do about each one, are in the README.
+
 ## The other way round: everything except
 
 The role in this guide lists what the group *may* do. That is how SELinux rules are normally written.
@@ -386,7 +410,8 @@ roles:
 ```
 
 `(/.*)?` means the directory and everything in it. You build the role and put it on the system in the same way. With the
-audit rule from step 1, every program the group starts as root is still logged with the person's name.
+audit rule from step 1, every program the group starts as root from their own login is logged with the person's name.
+What they start in other ways, such as a cron job or a service, may not be.
 
 This stops mistakes and casual reading. It does not stop someone who is determined to get around it. Give it only to
 people you would trust with full root, and use a role like the one in this guide when you can.

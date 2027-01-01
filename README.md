@@ -23,16 +23,16 @@ SELinux does the limiting. selsudo makes it practical to use:
 
 - **Roles for your own applications,** not only for the standard software that Red Hat's ready-made roles
   cover.
-- **A role is a short file:** which group, which files and services it manages, and what is always kept from
-  it. selsudo writes the policy, the SELinux users and roles, the file labels and the sudo rules from it.
+- **A role is a short file:** which group, and which files and services it manages. selsudo writes the policy, the
+  SELinux users and roles, the file labels and the sudo rules from it.
 - **Or the other way round:** give a group everything root may do, except the paths you list
   ([full root with exceptions](#full-root-with-exceptions)). This stops mistakes and casual reading, not someone
   determined to get around it.
 - **It refuses settings that would undo the limit,** such as a role that could change the files that decide
   its own rights, and it checks all role files together for conflicts.
 - **It closes known ways around a confined sudo role** that a hand-written setup tends to miss.
-- **It checks each server,** read-only: is SELinux enforcing, are the roles and mappings in place, has
-  anything drifted.
+- **It checks each server,** read-only: is SELinux enforcing, are the modules, roles and group mappings in place,
+  do the managed paths have the right labels. It does not find every change ([section 5](#5-check)).
 - **It is deployed with Puppet** as ordinary files and SELinux modules. Nothing extra runs on the servers, and
   what is deployed keeps working without selsudo.
 
@@ -614,6 +614,13 @@ It changes nothing. It reports (exit code 1 on any ERROR):
 - a path whose file context rule on the server differs from the build's (another module decides it),
   or whose label on disk differs (restorecon missing);
 - every exception a module was built with `--force` for, as a WARN, on every run.
+
+It does not report:
+
+- a policy module or guard whose content was changed: it looks for the modules by name only;
+- a group's sudo rule that is missing, or has another command list than the role file;
+- wrong labels on files further down in a managed directory: it looks at the path itself only;
+- sudo rules in LDAP: it reads the sudoers files only.
 
 ## 6. What selsudo does not protect against
 
