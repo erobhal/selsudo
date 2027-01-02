@@ -400,7 +400,8 @@ The role is a much tighter limit than the old sudo rule, but not a perfect one. 
 
 The role in this guide lists what the group *may* do. That is how SELinux rules are normally written.
 
-selsudo can also do the opposite: give a group everything root may do, except what you list.
+SELinux can also do the opposite, but it takes a hand-written constraint. selsudo writes it for you: give a group
+everything root may do, except what you list.
 
 ```yaml
 name: ops
